@@ -41,8 +41,12 @@ try:
 except ImportError:
     sys.exit('sitl_gui.py needs tkinter. On Debian, Ubuntu or Raspberry Pi OS: sudo apt install python3-tk')
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+# Folder with sitl.ps1, copter/, plane/ ...: next to the script, or next to the .exe when
+# built with PyInstaller (the Windows installer), whose own files unpack elsewhere.
+FROZEN = getattr(sys, 'frozen', False)
+ROOT = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
 IS_WIN = sys.platform == 'win32'
+APP_ID = 'ArduPilot.SITL'   # Windows taskbar identity; the installer's shortcuts use the same
 MAX_INSTANCES = 100            # instances 0..99 are watched (sitl -Swarm launches up to 100)
 SERIAL2_PORT = 5763            # SITL SERIAL2 TCP port of instance 0, +10 per instance
 DEFAULT_HOME = 'Apollo XI'                # default home of sitl.ps1 / sitl.sh, from autotest/locations.txt
@@ -1038,6 +1042,7 @@ class App:
         atexit.register(self.stop_launches, True)
 
         root.title('ArduPilot SITL')
+        self.set_icon()
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         root.geometry('%dx%d' % (min(sw - 80, 1440 * self.scale), min(sh - 120, 880 * self.scale)))
         apply_dark_theme(root, self.scale)
@@ -1046,6 +1051,17 @@ class App:
         self._build()
         root.protocol('WM_DELETE_WINDOW', self.on_close)
         self.tick()
+
+    def set_icon(self):
+        """Window and taskbar icon from assets/ (the .ico has every size Windows asks for)."""
+        try:
+            if IS_WIN:
+                self.root.iconbitmap(default=os.path.join(ROOT, 'assets', 'icon.ico'))
+            else:
+                self.icon = tk.PhotoImage(file=os.path.join(ROOT, 'assets', 'icon.png'))
+                self.root.iconphoto(True, self.icon)
+        except tk.TclError:
+            pass
 
     # layout
     def _build(self):
@@ -1490,9 +1506,13 @@ class App:
 
 def main():
     if IS_WIN:
-        try:   # crisp text on high-DPI screens
-            import ctypes
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)    # crisp text on high-DPI screens
+        except Exception:
+            pass
+        try:   # its own taskbar button and icon, rather than Python's
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
         except Exception:
             pass
     root = tk.Tk()

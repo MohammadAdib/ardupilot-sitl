@@ -12,3 +12,7 @@ plane/arduplane
 
 # map tile cache of sitl_gui.py
 .cache/
+# PyInstaller output (the Windows installer build)
+build/
+dist/
+*.spec

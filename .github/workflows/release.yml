@@ -1,0 +1,72 @@
+# On every push to main: build the GUI into an .exe, wrap it and the SITL builds in a Windows
+# installer, and refresh the one "latest" release with it. The release is updated in place
+# (its tag moved to the new commit, its installer replaced), so there is only ever one, and
+#   https://github.com/<owner>/<repo>/releases/latest/download/ArduPilot-SITL-Setup.exe
+# always serves the newest installer.
+name: Windows installer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# A newer push makes an older, still-running build pointless.
+concurrency:
+  group: latest-release
+  cancel-in-progress: true
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the GUI exe (PyInstaller)
+        run: |
+          python -m pip install --disable-pip-version-check --quiet pyinstaller pillow
+          python -m PyInstaller --noconfirm --clean --windowed --name "ArduPilot SITL" --icon assets/icon.ico sitl_gui.py
+
+      - name: Build the installer (Inno Setup)
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc /Qp "/DAppVersion=1.0.${{ github.run_number }}" installer\ardupilot-sitl.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Item dist\ArduPilot-SITL-Setup.exe | Format-Table Name, Length
+
+      - name: Update the "latest" release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          $sha = '${{ github.sha }}'
+          $repo = '${{ github.repository }}'
+          $subject = ("$env:COMMIT_MESSAGE" -split "`n")[0]
+          $built = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm') + ' UTC'
+          $notes = @(
+            "Windows installer for the GUI and the bundled Copter and Plane SITL, rebuilt from ``main`` on every push."
+            ''
+            "**[Download ArduPilot-SITL-Setup.exe](https://github.com/$repo/releases/latest/download/ArduPilot-SITL-Setup.exe)**"
+            ''
+            "Version 1.0.${{ github.run_number }}, built $built from [$($sha.Substring(0, 7))](https://github.com/$repo/commit/$sha)$(if ($subject) { ": $subject" })"
+            ''
+            'Installs for your user, without admin rights or Python, with a Start menu entry. The installer is not code-signed, so Windows SmartScreen may stop it: choose **More info**, then **Run anyway**.'
+          ) -join "`n"
+
+          git tag -f latest $sha
+          git push -f origin refs/tags/latest
+
+          gh release view latest --json tagName *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload latest dist/ArduPilot-SITL-Setup.exe --clobber
+            gh release edit latest --title 'ArduPilot SITL for Windows (latest)' --notes $notes --latest
+          } else {
+            gh release create latest dist/ArduPilot-SITL-Setup.exe --title 'ArduPilot SITL for Windows (latest)' --notes $notes --latest
+          }

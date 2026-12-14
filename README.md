@@ -1,6 +1,13 @@
+<img src="assets/icon.png" width="112" align="right" alt="">
+
 # ArduPilot SITL (prebuilt, Windows + Linux)
 
 Run ArduPilot Copter or Plane SITL without building anything: clone, run one script, connect a GCS.
+
+**Windows installer: [ArduPilot-SITL-Setup.exe](https://github.com/MohammadAdib/ardupilot-sitl/releases/latest/download/ArduPilot-SITL-Setup.exe)**,
+rebuilt from `main` on every push. It installs the [GUI](#gui) and the Copter and Plane SITL for your user, with a
+Start menu entry, and needs neither admin rights nor Python. The installer isn't code-signed, so Windows SmartScreen
+may stop it: choose **More info**, then **Run anyway**.
 
 - **Windows**: `sitl.ps1` runs the bundled official Cygwin SITL builds from
   `firmware.ardupilot.org/Tools/MissionPlanner/sitl/{CopterStable,PlaneStable}`
@@ -45,6 +52,9 @@ cd ardupilot-sitl
 ## GUI
 
 ![SITL GUI: two planes circling and three copters hovering at Apollo XI, in varying wind](docs/sitl-gui.png)
+
+On Windows, the [installer](https://github.com/MohammadAdib/ardupilot-sitl/releases/latest/download/ArduPilot-SITL-Setup.exe)
+is the quickest way to get it. From a clone:
 
 ```bash
 .\sitl.ps1               # Windows: either launcher, run with no arguments, opens the GUI
@@ -134,3 +144,8 @@ Named locations are resolved by the scripts themselves: the binary only reads th
 - The source build lives in `.build/ardupilot`; if it is interrupted, rerun the same command to resume.
 - `sitl.sh` also accepts the `sitl.ps1` spellings (`-Home`, `-Speedup`, `-WaitForGcs`, ...).
 - Inside WSL, use `sitl.sh` (native Linux build); from Windows itself, use `sitl.ps1`.
+- Every push to `main` runs `.github/workflows/release.yml`: PyInstaller turns `sitl_gui.py` into an .exe, Inno Setup
+  (`installer/ardupilot-sitl.iss`) packs it with the SITL builds, and the one `latest` release gets the new installer
+  (its tag moves to the new commit, so the download link never changes). The installed app keeps SITL's `runN`
+  folders and the map cache in its own folder, `%LOCALAPPDATA%\Programs\ArduPilot SITL`; uninstalling removes them.
+- The icon is drawn by `assets/make_icon.py` (needs Pillow), which writes `assets/icon.png` and `assets/icon.ico`.
