@@ -23,7 +23,7 @@ cd ardupilot-sitl
 Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 
 .\sitl.ps1 copter
-.\sitl.ps1 plane -Home Woodley
+.\sitl.ps1 plane -Home "Apollo XI"
 .\sitl.ps1 copter -Instance 1 -Speedup 5 -Wipe
 .\sitl.ps1 copter -Log
 .\sitl.ps1 copter -Swarm 5
@@ -36,7 +36,7 @@ git clone https://github.com/MohammadAdib/ardupilot-sitl
 cd ardupilot-sitl
 
 ./sitl.sh copter
-./sitl.sh plane --home Woodley
+./sitl.sh plane --home "Apollo XI"
 ./sitl.sh copter --instance 1 --speedup 5 --wipe
 ./sitl.sh copter --log
 ./sitl.sh copter --swarm 5
@@ -44,7 +44,7 @@ cd ardupilot-sitl
 
 ## GUI
 
-![SITL GUI: two planes circling and three copters hovering at Woodley, in varying wind](docs/sitl-gui.png)
+![SITL GUI: two planes circling and three copters hovering at Apollo XI, in varying wind](docs/sitl-gui.png)
 
 ```bash
 .\sitl.ps1               # Windows: either launcher, run with no arguments, opens the GUI
@@ -106,13 +106,13 @@ Notes:
 - instances `I .. I+N-1` (`I` = `-Instance`, default 0), each with its own ports, eeprom and `<vehicle>/runN`
 - MAVLink system ID = instance + 1, so a GCS shows them as separate vehicles
 - vehicle 0 at `-Home`, the rest lined up ahead of it along the home heading, `-Spacing` (10 m) apart,
-  all facing the home heading (on a runway location like `Woodley`, planes line up on the runway)
+  all facing the home heading (on a runway location like `Apollo XI`, planes line up on the runway)
 - all vehicles send MAVLink to UDP `127.0.0.1:14550`, so one GCS (QGroundControl, Mission Planner) sees the
   whole swarm; vehicle N is also on TCP `5760+10N`
 - output goes to `<vehicle>/runN/sitl.log`; Ctrl+C stops every vehicle
 
 ```bash
-./sitl.sh plane --swarm 3 --home Woodley --spacing 20
+./sitl.sh plane --swarm 3 --home "Apollo XI" --spacing 20
 ```
 
 Running several separate `--instance N` launches by hand also works, but they all share sysid 1 and spawn on

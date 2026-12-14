@@ -7,12 +7,12 @@
 #   ./sitl.sh copter --instance 1 --wipe
 #   ./sitl.sh copter --log
 #   ./sitl.sh copter --model hexa --home "37.4133,-121.9967,10,0"
-#   ./sitl.sh plane --home Woodley
+#   ./sitl.sh plane --home "Apollo XI"
 #   ./sitl.sh copter --swarm 5
-#   ./sitl.sh plane --swarm 3 --home Woodley --spacing 20
+#   ./sitl.sh plane --swarm 3 --home "Apollo XI" --spacing 20
 #   ./sitl.sh copter -- --some-sitl-flag value     # args after -- go to the binary
 #
-# sitl.ps1-style flags work too: ./sitl.sh plane -Home Woodley -Speedup 5
+# sitl.ps1-style flags work too: ./sitl.sh plane -Home "Apollo XI" -Speedup 5
 #
 # The bundled .exe files are Windows-only, so on first run this downloads the
 # official Linux SITL build from firmware.ardupilot.org into <vehicle>/. Where no

@@ -10,9 +10,9 @@
   .\sitl.ps1 copter -Instance 1 -Wipe
   .\sitl.ps1 copter -Log
   .\sitl.ps1 copter -Model hexa -Home "37.4133,-121.9967,10,0"
-  .\sitl.ps1 plane -Home Woodley
+  .\sitl.ps1 plane -Home "Apollo XI"
   .\sitl.ps1 copter -Swarm 5
-  .\sitl.ps1 plane -Swarm 3 -Home Woodley -Spacing 20
+  .\sitl.ps1 plane -Swarm 3 -Home "Apollo XI" -Spacing 20
 #>
 param(
   # Leave out, with no other arguments, to open the GUI instead.
@@ -23,7 +23,7 @@ param(
   # SITL physics model; defaults to 'quad' for copter, 'plane' for plane.
   [string]$Model,
 
-  # lat,lon,alt(m AMSL),heading, or a name from autotest\locations.txt (e.g. Woodley).
+  # lat,lon,alt(m AMSL),heading, or a name from autotest\locations.txt (e.g. Apollo XI).
   # Default is ArduPilot's CMAC field (Canberra).
   [Alias('Home')]
   [string]$Location = '-35.363261,149.165230,584,353',
