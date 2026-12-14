@@ -1,0 +1,1499 @@
+#!/usr/bin/env python3
+"""ArduPilot SITL GUI: start copter/plane vehicles, watch every running SITL instance on a map,
+command them, and set the simulated wind (steady, random, or varying like real wind).
+
+    python3 sitl_gui.py          (Windows: py sitl_gui.py, or pyw sitl_gui.py without a console window)
+
+Standard library only: Python 3.8+ with tkinter (Debian, Ubuntu, Raspberry Pi OS: sudo apt install python3-tk).
+Vehicles are started through sitl.ps1 / sitl.sh, so they get the same params, ports and run directories
+as a command-line launch, and closing the window stops them.
+
+The map shows every SITL instance on this machine however it was started: the GUI connects to each
+instance's SERIAL2 TCP port (5763 + 10*N), which leaves TCP 5760 and UDP 14550 free for a GCS.
+The map uses the same layers as Titan-Skynet: Esri World Imagery (satellite) and OpenStreetMap
+(streets), cached in .cache/tiles. With Pillow installed (pip install pillow) satellite tiles load
+faster: Tk can't decode Esri's JPEG tiles, so without it Esri renders each tile as a PNG instead.
+"""
+
+import atexit
+import base64
+import collections
+import errno
+import math
+import os
+import queue
+import random
+import re
+import selectors
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+try:
+    import tkinter as tk
+    from tkinter import font as tkfont, messagebox, ttk
+except ImportError:
+    sys.exit('sitl_gui.py needs tkinter. On Debian, Ubuntu or Raspberry Pi OS: sudo apt install python3-tk')
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+IS_WIN = sys.platform == 'win32'
+MAX_INSTANCES = 100            # instances 0..99 are watched (sitl -Swarm launches up to 100)
+SERIAL2_PORT = 5763            # SITL SERIAL2 TCP port of instance 0, +10 per instance
+CMAC = (-35.363261, 149.165230)  # default home of sitl.ps1 / sitl.sh
+USER_AGENT = 'ardupilot-sitl-gui/1.0'
+MODELS = {'copter': ('quad', 'hexa', 'octa'), 'plane': ('plane', 'quadplane')}
+
+# Dark theme
+BG, PANEL, FIELD, BORDER, HOVER = '#1b1d21', '#212429', '#2a2e35', '#383d45', '#343943'
+FG, DIM, ACCENT, ACCENT_HI = '#e4e7eb', '#8d949e', '#2f7cf6', '#4a8ff8'
+DANGER, DANGER_HI, ERR, WARN = '#b9372c', '#d0463a', '#ff6b6b', '#f5b942'
+MAP_BG, TILE_EMPTY, TILE_LINE = '#15171a', '#1a1c20', '#24272c'
+PALETTE = ('#ff5c5c', '#4da3ff', '#3ddc84', '#ffb347', '#c084fc',
+           '#ff7ac6', '#2dd4bf', '#facc15', '#a3e635', '#fb923c')
+
+# --------------------------------------------------------------------------------------------- MAVLink
+# Only the handful of messages this GUI reads and sends, so pymavlink isn't needed.
+
+
+def x25crc(data, crc=0xFFFF):
+    for b in data:
+        t = (b ^ crc) & 0xFF
+        t = (t ^ (t << 4)) & 0xFF
+        crc = (crc >> 8) ^ (t << 8) ^ (t << 3) ^ (t >> 4)
+    return crc
+
+
+# msgid: (CRC_EXTRA, struct format of the leading fields we read, their names)
+RX = {
+    0: (50, '<IBBBBB', 'custom_mode type autopilot base_mode system_status mavlink_version'),
+    1: (124, '<IIIHHhHHHHHHb', 'present enabled health load voltage_battery current_battery '
+                               'drop_rate errors_comm errors1 errors2 errors3 errors4 battery_remaining'),
+    22: (220, '<fHH16sB', 'param_value param_count param_index param_id param_type'),
+    24: (24, '<QiiiHHHHBB', 'time_usec lat lon alt eph epv vel cog fix_type satellites_visible'),
+    33: (104, '<IiiiihhhH', 'time_boot_ms lat lon alt relative_alt vx vy vz hdg'),
+    77: (143, '<HB', 'command result'),
+    242: (104, '<iii', 'latitude longitude altitude'),
+    253: (83, '<B50s', 'severity text'),
+}
+RX = {k: (crc, fmt, names.split(), struct.calcsize(fmt)) for k, (crc, fmt, names) in RX.items()}
+
+MAV_CMD_NAV_TAKEOFF = 22
+MAV_CMD_DO_SET_MODE = 176
+MAV_CMD_COMPONENT_ARM_DISARM = 400
+MAV_CMD_SET_MESSAGE_INTERVAL = 511
+CMD_NAMES = {22: 'Takeoff', 176: 'Set mode', 400: 'Arm/disarm', 511: 'Set message interval'}
+MAV_RESULTS = ('accepted', 'temporarily rejected', 'denied', 'unsupported', 'failed', 'in progress', 'cancelled')
+STREAMS = {33: 5, 1: 1, 24: 1, 242: 0.5}   # telemetry asked of each vehicle: msgid -> Hz
+GCS_SYSID, GCS_COMPID = 255, 190
+
+COPTER_MODES = {
+    0: 'STABILIZE', 1: 'ACRO', 2: 'ALT_HOLD', 3: 'AUTO', 4: 'GUIDED', 5: 'LOITER', 6: 'RTL', 7: 'CIRCLE',
+    9: 'LAND', 11: 'DRIFT', 13: 'SPORT', 14: 'FLIP', 15: 'AUTOTUNE', 16: 'POSHOLD', 17: 'BRAKE', 18: 'THROW',
+    19: 'AVOID_ADSB', 20: 'GUIDED_NOGPS', 21: 'SMART_RTL', 22: 'FLOWHOLD', 23: 'FOLLOW', 24: 'ZIGZAG',
+    25: 'SYSTEMID', 26: 'AUTOROTATE', 27: 'AUTO_RTL', 28: 'TURTLE'}
+PLANE_MODES = {
+    0: 'MANUAL', 1: 'CIRCLE', 2: 'STABILIZE', 3: 'TRAINING', 4: 'ACRO', 5: 'FBWA', 6: 'FBWB', 7: 'CRUISE',
+    8: 'AUTOTUNE', 10: 'AUTO', 11: 'RTL', 12: 'LOITER', 13: 'TAKEOFF', 14: 'AVOID_ADSB', 15: 'GUIDED',
+    17: 'QSTABILIZE', 18: 'QHOVER', 19: 'QLOITER', 20: 'QLAND', 21: 'QRTL', 22: 'QAUTOTUNE', 23: 'QACRO',
+    24: 'THERMAL', 25: 'LOITER_ALT_QLAND', 26: 'AUTOLAND'}
+# Modes offered in the GUI (the tables above still name whatever a vehicle reports). Stick-flown modes
+# such as LOITER, ALT_HOLD or FBWA are left out: SITL's throttle stick rests at minimum, so a copter
+# put in one sinks to the ground and a plane glides down.
+COPTER_MENU = ('GUIDED', 'AUTO', 'BRAKE', 'RTL', 'SMART_RTL', 'LAND')
+PLANE_MENU = ('TAKEOFF', 'GUIDED', 'AUTO', 'LOITER', 'CIRCLE', 'RTL', 'QLAND', 'QRTL')
+MAV_TYPES = {1: 'Plane', 2: 'Quad', 3: 'Coax', 4: 'Heli', 13: 'Hexa', 14: 'Octa', 15: 'Tri', 29: 'Dodeca'}
+MAV_TYPES.update({t: 'VTOL' for t in range(19, 26)})
+PLANE_TYPES = {1} | set(range(19, 26))
+GPS_FIX = ('no GPS', 'no fix', '2D', '3D', 'DGPS', 'RTK float', 'RTK')
+
+
+class MavParser:
+    """Splits a MAVLink 1/2 byte stream into frames; returns (sysid, compid, msgid, fields) for messages in RX."""
+
+    def __init__(self):
+        self.buf = bytearray()
+
+    def feed(self, data):
+        buf = self.buf
+        buf += data
+        out = []
+        while True:
+            starts = [i for i in (buf.find(0xFD), buf.find(0xFE)) if i >= 0]
+            if not starts:
+                buf.clear()
+                break
+            if min(starts):
+                del buf[:min(starts)]
+            if buf[0] == 0xFD:
+                if len(buf) < 10:
+                    break
+                end = 10 + buf[1]
+                total = end + 2 + (13 if buf[2] & 1 else 0)   # + signature
+                sysid, compid, msgid = buf[5], buf[6], buf[7] | buf[8] << 8 | buf[9] << 16
+            else:
+                if len(buf) < 6:
+                    break
+                end = 6 + buf[1]
+                total = end + 2
+                sysid, compid, msgid = buf[3], buf[4], buf[5]
+            if len(buf) < total:
+                break
+            spec = RX.get(msgid)
+            if spec is None:          # not ours: skip the whole frame unchecked
+                del buf[:total]
+                continue
+            crc_extra, fmt, names, size = spec
+            if x25crc((crc_extra,), x25crc(buf[1:end])) != buf[end] | buf[end + 1] << 8:
+                del buf[:1]           # bad CRC: resync on the next start byte
+                continue
+            # MAVLink 2 trims trailing zero bytes from payloads; put them back.
+            payload = bytes(buf[end - buf[1]:end])[:size].ljust(size, b'\0')
+            out.append((sysid, compid, msgid, dict(zip(names, struct.unpack(fmt, payload)))))
+            del buf[:total]
+        return out
+
+
+def mav_pack(seq, msgid, crc_extra, payload):
+    """One MAVLink 2 frame from this GCS."""
+    payload = payload.rstrip(b'\0') or b'\0'
+    hdr = struct.pack('<BBBBBBHB', len(payload), 0, 0, seq, GCS_SYSID, GCS_COMPID, msgid & 0xFFFF, msgid >> 16)
+    crc = x25crc((crc_extra,), x25crc(hdr + payload))
+    return b'\xfd' + hdr + payload + struct.pack('<H', crc)
+
+
+def wait_for(cond, timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.1)
+    return cond()
+
+# --------------------------------------------------------------------------------------------- vehicles
+
+
+class Vehicle:
+    """Latest telemetry of one SITL instance: written by its Link thread, read by the UI under Fleet.lock."""
+
+    def __init__(self, inst):
+        self.inst = inst
+        self.sysid = None
+        self.mav_type = 0
+        self.custom_mode = None
+        self.armed = False
+        self.lat = self.lon = None
+        self.alt = self.hdg = self.gs = 0.0
+        self.volt = self.batt = None
+        self.fix = self.sats = 0
+        self.home = None
+        self.trail = collections.deque(maxlen=1500)
+
+    @property
+    def is_plane(self):
+        return self.mav_type in PLANE_TYPES
+
+    @property
+    def modes(self):
+        return PLANE_MODES if self.is_plane else COPTER_MODES
+
+    def mode_name(self):
+        if self.custom_mode is None:
+            return ''
+        return self.modes.get(self.custom_mode, 'mode %d' % self.custom_mode)
+
+
+class Link(threading.Thread):
+    """TCP connection to one SITL instance's SERIAL2: reads telemetry into a Vehicle and sends commands."""
+
+    def __init__(self, sock, inst, fleet):
+        super().__init__(daemon=True)
+        self.sock, self.inst, self.fleet = sock, inst, fleet
+        self.vehicle = Vehicle(inst)
+        self.parser = MavParser()
+        self.seq = 0
+        self.send_lock = threading.Lock()
+        self.last_pos = self.last_request = 0.0
+
+    def run(self):
+        self.sock.settimeout(1.0)
+        try:
+            while not self.fleet.stopping:
+                try:
+                    data = self.sock.recv(65536)
+                except socket.timeout:
+                    data = None
+                if data == b'':
+                    break
+                if data:
+                    msgs = self.parser.feed(data)
+                    with self.fleet.lock:
+                        for m in msgs:
+                            self.handle(*m)
+                # Ask for telemetry once the vehicle is known, and again if it stops coming (e.g. after a reboot).
+                now = time.time()
+                if self.vehicle.sysid is not None and now - self.last_pos > 3 and now - self.last_request > 5:
+                    self.request_streams()
+        except OSError:
+            pass
+        finally:
+            self.sock.close()
+            self.fleet.link_closed(self)
+
+    def handle(self, sysid, compid, msgid, f):
+        v = self.vehicle
+        if msgid == 0:
+            # The autopilot itself, not a GCS or gimbal heartbeat routed through it.
+            if compid != 1 or f['autopilot'] == 8:
+                return
+            if v.sysid is None:
+                self.fleet.events.put(('hello', self.inst, sysid))
+            v.sysid, v.mav_type, v.custom_mode = sysid, f['type'], f['custom_mode']
+            v.armed = bool(f['base_mode'] & 128)
+        elif sysid != v.sysid:
+            return
+        elif msgid == 33:
+            self.last_pos = time.time()   # the stream is flowing, even if this position isn't usable yet
+            # Until GPS has a fix, a plane reports a dead-reckoned position that starts at 0,0.
+            if v.fix < 3 or (f['lat'] == 0 and f['lon'] == 0):
+                return
+            v.lat, v.lon = f['lat'] / 1e7, f['lon'] / 1e7
+            v.alt = f['relative_alt'] / 1000.0
+            v.gs = math.hypot(f['vx'], f['vy']) / 100.0
+            if f['hdg'] != 65535:
+                v.hdg = f['hdg'] / 100.0
+            if not v.trail:
+                v.trail.append((v.lat, v.lon))
+            else:
+                moved = abs(v.trail[-1][0] - v.lat) + abs(v.trail[-1][1] - v.lon)
+                if moved > 0.02:        # a jump of kilometres: start a new trail
+                    v.trail.clear()
+                if moved > 5e-6:        # ~0.5 m
+                    v.trail.append((v.lat, v.lon))
+        elif msgid == 1:
+            v.volt = None if f['voltage_battery'] == 65535 else f['voltage_battery'] / 1000.0
+            v.batt = None if f['battery_remaining'] < 0 else f['battery_remaining']
+        elif msgid == 24:
+            v.fix, v.sats = f['fix_type'], f['satellites_visible']
+        elif msgid == 242:
+            v.home = (f['latitude'] / 1e7, f['longitude'] / 1e7)
+        elif msgid == 22:
+            name = f['param_id'].split(b'\0', 1)[0].decode('ascii', 'replace')
+            if name.startswith('SIM_WIND'):
+                self.fleet.events.put(('param', self.inst, name, f['param_value']))
+        elif msgid == 253:
+            text = f['text'].split(b'\0', 1)[0].decode('ascii', 'replace')
+            self.fleet.events.put(('text', self.inst, f['severity'], text))
+        elif msgid == 77:
+            self.fleet.events.put(('ack', self.inst, f['command'], f['result']))
+
+    def send(self, msgid, crc_extra, payload):
+        with self.send_lock:
+            frame = mav_pack(self.seq, msgid, crc_extra, payload)
+            self.seq = (self.seq + 1) & 0xFF
+            try:
+                self.sock.sendall(frame)
+            except OSError:
+                pass
+
+    def command(self, cmd, *params):
+        p = (list(params) + [0.0] * 7)[:7]
+        self.send(76, 152, struct.pack('<7fHBBB', *p, cmd, self.vehicle.sysid or 0, 1, 0))   # COMMAND_LONG
+
+    def set_param(self, name, value):
+        self.send(23, 168, struct.pack('<fBB16sB', value, self.vehicle.sysid or 0, 1, name.encode(), 9))  # PARAM_SET
+
+    def request_param(self, name):
+        self.send(20, 214, struct.pack('<hBB16s', -1, self.vehicle.sysid or 0, 1, name.encode()))  # PARAM_REQUEST_READ
+
+    def set_wind(self, direction, speed, turbulence=None):
+        self.set_param('SIM_WIND_DIR', direction)
+        self.set_param('SIM_WIND_SPD', speed)
+        if turbulence is not None:
+            self.set_param('SIM_WIND_TURB', turbulence)
+
+    def request_streams(self):
+        self.last_request = time.time()
+        for msgid, hz in STREAMS.items():
+            self.command(MAV_CMD_SET_MESSAGE_INTERVAL, msgid, 1e6 / hz)
+
+    def set_mode(self, name):
+        num = next((k for k, n in self.vehicle.modes.items() if n == name), None)
+        if num is not None:
+            self.command(MAV_CMD_DO_SET_MODE, 1, num)   # 1 = MAV_MODE_FLAG_CUSTOM_MODE_ENABLED
+        return num is not None
+
+    def takeoff(self, alt):
+        """Copter: GUIDED, arm, takeoff. Plane: TAKEOFF mode (climbs to TKOFF_ALT), arm. Runs on its own thread."""
+        v = self.vehicle
+
+        def note(text, tag=''):
+            self.fleet.events.put(('note', self.inst, text, tag))
+        if v.armed and v.alt > 1:
+            return note('takeoff: already flying', 'warn')
+        mode = 'TAKEOFF' if v.is_plane else 'GUIDED'
+        if v.is_plane:
+            self.set_param('TKOFF_ALT', alt)
+        self.set_mode(mode)
+        if not wait_for(lambda: v.mode_name() == mode, 3):
+            return note('takeoff: did not switch to %s' % mode, 'warn')
+        if not v.armed:
+            self.command(MAV_CMD_COMPONENT_ARM_DISARM, 1)
+            if not wait_for(lambda: v.armed, 5):
+                return note('takeoff: not armed (see the PreArm messages)', 'warn')
+        if not v.is_plane:
+            self.command(MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, alt)
+        note('taking off to %g m' % alt)
+
+
+def ou_step(x, dt, tau, sd):
+    """One step of an Ornstein-Uhlenbeck process: a random walk pulled back to 0 (time constant tau, spread sd)."""
+    return x - x * dt / tau + sd * math.sqrt(2 * dt / tau) * random.gauss(0, 1)
+
+
+class Wind:
+    """The wind the GUI gives every vehicle (SIM_WIND_DIR/SPD/TURB): steady, or varying like real wind.
+
+    Varying wind wanders in direction (more in light air) and drifts in speed over tens of seconds,
+    with a gust every ~25 s on average; SIM_WIND_TURB adds SITL's own fast turbulence on top.
+    Direction is where the wind blows from, in degrees, as in weather reports.
+    """
+
+    def __init__(self):
+        self.active = False    # set by the user in this session (until then the GUI leaves wind alone)
+        self.known = False     # something to show: set here, or read from a vehicle
+        self.direction = self.speed = self.turbulence = 0.0
+        self.vary = False
+        self.now_dir = self.now_speed = 0.0
+        self._dir_off = self._spd_off = 0.0
+        self._gust_start = None
+        self._next_gust = 0.0
+
+    def set(self, direction, speed, turbulence, vary):
+        self.active = self.known = True
+        self.direction, self.speed, self.turbulence, self.vary = direction % 360, speed, turbulence, vary
+        self.now_dir, self.now_speed = self.direction, speed
+        self._dir_off = self._spd_off = 0.0
+        self._gust_start = None
+        self._next_gust = time.time() + random.uniform(5, 20)
+
+    def step(self, dt):
+        if not (self.vary and self.speed > 0):
+            self.now_dir, self.now_speed = self.direction, self.speed
+            return
+        now = time.time()
+        self._dir_off = ou_step(self._dir_off, dt, 90.0, max(8.0, 30.0 - 2.0 * self.speed))
+        self._spd_off = max(-0.6, min(0.6, ou_step(self._spd_off, dt, 40.0, 0.2)))
+        gust = 0.0
+        if self._gust_start is None and now >= self._next_gust:
+            self._gust_start = now
+            self._gust_amp = self.speed * random.uniform(0.25, 0.55)
+            self._gust_hold = random.uniform(2.0, 6.0)
+        if self._gust_start is not None:   # up over 2 s, hold, die away over 4 s
+            t = now - self._gust_start
+            if t < 2.0:
+                gust = self._gust_amp * t / 2.0
+            elif t < 2.0 + self._gust_hold:
+                gust = self._gust_amp
+            elif t < 6.0 + self._gust_hold:
+                gust = self._gust_amp * (1 - (t - 2.0 - self._gust_hold) / 4.0)
+            else:
+                self._gust_start = None
+                self._next_gust = now + random.expovariate(1 / 25.0)
+        self.now_dir = (self.direction + self._dir_off) % 360
+        self.now_speed = max(0.0, self.speed * (1 + self._spd_off) + gust)
+
+
+class Fleet:
+    """Finds SITL instances on this machine and keeps one Link per instance."""
+
+    def __init__(self, events):
+        self.events = events
+        self.lock = threading.Lock()
+        self.links = {}
+        self.stopping = False
+        threading.Thread(target=self._scan, daemon=True).start()
+
+    def _scan(self):
+        # Non-blocking connects to every free SERIAL2 port at once: on Windows a refused
+        # loopback connect takes ~2 s, so probing one port at a time would be far too slow.
+        while not self.stopping:
+            with self.lock:
+                busy = set(self.links)
+            sel = selectors.DefaultSelector()
+            for inst in range(MAX_INSTANCES):
+                if inst in busy:
+                    continue
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setblocking(False)
+                if s.connect_ex(('127.0.0.1', SERIAL2_PORT + 10 * inst)) in (0, errno.EINPROGRESS, errno.EWOULDBLOCK):
+                    sel.register(s, selectors.EVENT_WRITE, inst)
+                else:
+                    s.close()
+            deadline = time.time() + 1.0
+            while sel.get_map() and time.time() < deadline:
+                for key, _ in sel.select(deadline - time.time()):
+                    s = key.fileobj
+                    sel.unregister(s)
+                    if s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
+                        self._add(s, key.data)
+                    else:
+                        s.close()
+            for key in list(sel.get_map().values()):
+                sel.unregister(key.fileobj)
+                key.fileobj.close()
+            sel.close()
+            time.sleep(1.0)
+
+    def _add(self, sock, inst):
+        sock.setblocking(True)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        link = Link(sock, inst, self)
+        with self.lock:
+            self.links[inst] = link
+        link.start()
+
+    def link_closed(self, link):
+        with self.lock:
+            if self.links.get(link.inst) is link:
+                del self.links[link.inst]
+        if link.vehicle.sysid is not None:
+            self.events.put(('gone', link.inst))
+
+# --------------------------------------------------------------------------------------------- launching
+
+
+class Launch:
+    """One sitl.ps1 / sitl.sh run started from the GUI."""
+
+    def __init__(self, proc, label, insts):
+        self.proc, self.label, self.insts = proc, label, insts
+        self.stopped = False
+
+    @property
+    def running(self):
+        return self.proc.poll() is None
+
+
+def launch_command(vehicle, model, home, swarm, spacing, speedup, inst, wipe, log):
+    opts = [('Model', model), ('Home', home), ('Swarm', swarm), ('Spacing', '%g' % spacing),
+            ('Speedup', '%g' % speedup), ('Instance', inst)]
+    if IS_WIN:
+        cmd = ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+               os.path.join(ROOT, 'sitl.ps1'), vehicle]
+        # -Name:value, so a home such as "-35.36,149.16,584,353" isn't taken for a parameter name.
+        cmd += ['-%s:%s' % (k, v) for k, v in opts if v != '']
+        cmd += ['-Wipe'] * wipe + ['-Log'] * log
+    else:
+        cmd = ['bash', os.path.join(ROOT, 'sitl.sh'), vehicle]
+        for k, v in opts:
+            if v != '':
+                cmd += ['--' + k.lower(), str(v)]
+        cmd += ['--wipe'] * wipe + ['--log'] * log
+    return cmd
+
+
+POPEN_KW = {'creationflags': subprocess.CREATE_NO_WINDOW} if IS_WIN else {'start_new_session': True}
+
+
+def kill_tree(proc):
+    """Stops a launch and the SITL processes it started."""
+    if proc.poll() is not None:
+        return
+    if IS_WIN:
+        subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)   # sitl.sh runs in its own process group
+        proc.wait(3)
+    except ProcessLookupError:
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def read_locations():
+    names = []
+    try:
+        with open(os.path.join(ROOT, 'autotest', 'locations.txt'), encoding='utf-8', errors='replace') as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith('#') and '=' in line:
+                    names.append(line.split('=', 1)[0].strip())
+    except OSError:
+        pass
+    return sorted(names, key=str.lower)
+
+# --------------------------------------------------------------------------------------------- map
+
+
+def to_world(lat, lon, z, tile=256):
+    """Web Mercator pixel coordinates at zoom z."""
+    n = tile << z
+    s = math.sin(math.radians(max(-85.05, min(85.05, lat))))
+    return (lon + 180.0) / 360.0 * n, (0.5 - math.log((1 + s) / (1 - s)) / (4 * math.pi)) * n
+
+
+def from_world(x, y, z, tile=256):
+    n = tile << z
+    return math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * y / n)))), x / n * 360.0 - 180.0
+
+
+try:   # optional: decodes Esri's JPEG imagery tiles, which Tk can't
+    from io import BytesIO
+    from PIL import Image
+except ImportError:
+    Image = None
+
+# Same layers as Titan-Skynet's map: Esri World Imagery and OpenStreetMap.
+MAP_STYLES = {
+    'Satellite': 'Imagery \u00a9 Esri, Maxar, Earthstar Geographics',
+    'Streets': '\u00a9 OpenStreetMap contributors',
+}
+ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/'
+WEB_MERCATOR_HALF = 20037508.342789244
+
+
+def tile_source(style, z, x, y, px):
+    """(URL, cache file name) of a px-sized tile."""
+    if style == 'Streets':
+        return 'https://tile.openstreetmap.org/%d/%d/%d.png' % (z, x, y), 'streets/%d/%d/%d.png' % (z, x, y)
+    if Image is not None:   # the cached JPEG tiles, as Skynet loads them
+        return ESRI + 'tile/%d/%d/%d' % (z, y, x), 'satellite/%d/%d/%d.jpg' % (z, x, y)
+    # Without Pillow, have Esri render the same imagery as PNG (slower, bigger, but needs nothing installed).
+    size = 2 * WEB_MERCATOR_HALF / (1 << z)
+    x0, y1 = -WEB_MERCATOR_HALF + x * size, WEB_MERCATOR_HALF - y * size
+    return (ESRI + 'export?bbox=%.4f,%.4f,%.4f,%.4f&bboxSR=3857&imageSR=3857&size=%d,%d&format=png&f=image'
+            % (x0, y1 - size, x0 + size, y1, px, px), 'satellite-png%d/%d/%d/%d.png' % (px, z, x, y))
+
+
+def to_png(data, px):
+    """Tile bytes as a px-sized PNG for Tk, via Pillow when it's there (else Tk gets the bytes as they are)."""
+    if Image is None or not data:
+        return data
+    try:
+        im = Image.open(BytesIO(data))
+        if im.format == 'PNG' and im.width >= px:
+            return data
+        im = im.convert('RGB')
+        if im.width < px:
+            im = im.resize((px, px), Image.BICUBIC)
+        out = BytesIO()
+        im.save(out, 'PNG', compress_level=1)
+        return out.getvalue()
+    except Exception:
+        return b''
+
+
+class TileCache:
+    """Map tiles: an in-memory LRU over a disk cache in .cache/tiles, fetched by worker threads."""
+    MAX_AGE = 30 * 86400
+
+    def __init__(self, tile_px):
+        self.px = tile_px              # 256, or 512 on high-DPI screens
+        self.style = 'Satellite'
+        self.dir = os.path.join(ROOT, '.cache', 'tiles')
+        self.mem = collections.OrderedDict()
+        self.pending = set()
+        self.failed = {}
+        self.visible = set()
+        self.todo = queue.Queue()
+        self.done = queue.Queue()
+        self.online = None
+        # 2 connections, as tile servers ask; 4 when Esri renders PNGs, which take ~1 s each.
+        for _ in range(2 if Image is not None else 4):
+            threading.Thread(target=self._worker, daemon=True).start()
+
+    def begin(self):
+        self.visible = set()
+
+    def get(self, z, x, y):
+        key = (self.style, z, x, y)
+        self.visible.add(key)
+        img = self.mem.get(key)
+        if img is not None:
+            self.mem.move_to_end(key)
+            return img
+        if key not in self.pending and time.time() - self.failed.get(key, 0) > 30:
+            self.pending.add(key)
+            self.todo.put(key)
+        return None
+
+    def poll(self):
+        """Turns fetched tiles into images (Tk objects belong to the UI thread). True if any arrived."""
+        got = False
+        while True:
+            try:
+                key, data = self.done.get_nowait()
+            except queue.Empty:
+                break
+            self.pending.discard(key)
+            if data is None:            # scrolled out of view before its turn
+                continue
+            try:
+                if not data:
+                    raise tk.TclError('no tile')
+                img = tk.PhotoImage(data=base64.b64encode(data).decode('ascii'), format='png')
+                if 0 < img.width() < self.px:          # 256 px tiles on a high-DPI screen
+                    img = img.zoom(self.px // img.width())
+                self.mem[key] = img
+                got = True
+            except tk.TclError:
+                self.failed[key] = time.time()
+        while len(self.mem) > 600:
+            self.mem.popitem(last=False)
+        return got
+
+    def _worker(self):
+        while True:
+            key = self.todo.get()
+            if key not in self.visible:
+                self.done.put((key, None))
+                continue
+            url, name = tile_source(*key, self.px)
+            path = os.path.join(self.dir, *name.split('/'))
+            cached, fresh = b'', False
+            try:
+                with open(path, 'rb') as f:
+                    cached = f.read()
+                fresh = time.time() - os.path.getmtime(path) < self.MAX_AGE
+            except OSError:
+                pass
+            data = cached if fresh else self._download(url, path) or cached
+            self.done.put((key, to_png(data, self.px)))
+
+    def _download(self, url, path):
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                data = r.read()
+            self.online = True
+        except urllib.error.HTTPError:
+            self.online = True
+            return b''
+        except Exception:
+            self.online = False
+            return b''
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + '.tmp', 'wb') as f:
+                f.write(data)
+            os.replace(path + '.tmp', path)
+        except OSError:
+            pass
+        return data
+
+
+def fmt(value, digits=1):
+    """Number without a '-0.0' for tiny negatives."""
+    return '%.*f' % (digits, 0.0 if abs(value) < 0.5 * 10 ** -digits else value)
+
+
+class MapView:
+    MIN_ZOOM, MAX_ZOOM = 2, 19
+
+    def __init__(self, parent, app):
+        self.app = app
+        self.s = s = app.scale
+        self.T = 512 if s >= 1.5 else 256      # on-screen tile size: retina tiles on high-DPI screens
+        self.frame = ttk.Frame(parent)
+        bar = ttk.Frame(self.frame, padding=(6, 6, 6, 4))
+        bar.pack(fill='x')
+        ttk.Button(bar, text='Fit all', command=self.fit_all).pack(side='left')
+        ttk.Button(bar, text='+', width=3, command=lambda: self.zoom_by(1)).pack(side='left', padx=(6, 0))
+        ttk.Button(bar, text='\u2212', width=3, command=lambda: self.zoom_by(-1)).pack(side='left', padx=(2, 0))
+        self.follow = tk.BooleanVar()
+        ttk.Checkbutton(bar, text='Follow selected', variable=self.follow).pack(side='left', padx=(12, 0))
+        self.v_style = tk.StringVar(value='Satellite')
+        cb = ttk.Combobox(bar, textvariable=self.v_style, values=tuple(MAP_STYLES), state='readonly', width=9)
+        cb.pack(side='right')
+        cb.bind('<<ComboboxSelected>>', self.on_style)
+        ttk.Label(bar, text='Map', style='Dim.TLabel').pack(side='right', padx=(12, 4))
+        self.coord = ttk.Label(bar, style='Dim.TLabel')
+        self.coord.pack(side='right')
+        self.canvas = c = tk.Canvas(self.frame, bg=MAP_BG, highlightthickness=0, borderwidth=0)
+        c.pack(fill='both', expand=True)
+        self.font = tkfont.nametofont('TkDefaultFont').copy()
+        self.font.configure(weight='bold')
+        self.small = tkfont.nametofont('TkDefaultFont').copy()
+        self.small.configure(size=max(7, abs(self.small.cget('size')) - 1))
+        self.tiles = TileCache(self.T)
+        self.zoom = 16
+        self.cx, self.cy = to_world(*CMAC, self.zoom, self.T)
+        self.snaps, self.selected, self.hits = [], set(), []
+        self.autofit, self.fit_count = True, -1
+        self.press = None
+        self.dirty = True
+        c.bind('<Configure>', lambda e: self.redraw())
+        c.bind('<ButtonPress-1>', self.on_press)
+        c.bind('<B1-Motion>', self.on_drag)
+        c.bind('<ButtonRelease-1>', self.on_release)
+        c.bind('<Double-Button-1>', lambda e: self.zoom_at(e.x, e.y, 1))
+        c.bind('<MouseWheel>', lambda e: self.zoom_at(e.x, e.y, 1 if e.delta > 0 else -1))
+        c.bind('<Button-4>', lambda e: self.zoom_at(e.x, e.y, 1))
+        c.bind('<Button-5>', lambda e: self.zoom_at(e.x, e.y, -1))
+        c.bind('<Motion>', self.on_motion)
+
+    # view
+    def origin(self):
+        return round(self.cx - self.canvas.winfo_width() / 2), round(self.cy - self.canvas.winfo_height() / 2)
+
+    def redraw(self):
+        self.draw_tiles()
+        self.draw_vehicles()
+
+    def on_style(self, _e=None):
+        self.tiles.style = self.v_style.get()
+        self.redraw()
+
+    def update(self, snaps, selected):
+        """Called by the UI tick with fresh vehicle snapshots."""
+        self.snaps, self.selected = snaps, selected
+        pos = [(v.lat, v.lon) for v in snaps if v.lat is not None]
+        if self.follow.get():
+            pts = [to_world(v.lat, v.lon, self.zoom, self.T) for v in snaps
+                   if v.inst in selected and v.lat is not None]
+            if pts:
+                self.cx = sum(p[0] for p in pts) / len(pts)
+                self.cy = sum(p[1] for p in pts) / len(pts)
+                self.dirty = True
+        # Until the user pans or zooms, keep every vehicle (and its home) in view.
+        elif self.autofit and pos and (len(pos) != self.fit_count or not self.in_view(pos)):
+            self.fit_count = len(pos)
+            self.fit(pos + [v.home for v in snaps if v.home])
+        if self.dirty:
+            self.draw_tiles()
+        self.draw_vehicles()
+
+    def fit(self, pts):
+        w = max(50, self.canvas.winfo_width() - 160 * self.s)
+        h = max(50, self.canvas.winfo_height() - 160 * self.s)
+        for z in range(self.MAX_ZOOM, self.MIN_ZOOM - 1, -1):
+            xy = [to_world(la, lo, z, self.T) for la, lo in pts]
+            xs, ys = [p[0] for p in xy], [p[1] for p in xy]
+            if max(xs) - min(xs) <= w and max(ys) - min(ys) <= h:
+                break
+        self.zoom = z
+        self.cx, self.cy = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
+        self.dirty = True
+
+    def in_view(self, pts):
+        c, m = self.canvas, 40 * self.s
+        w, h = c.winfo_width(), c.winfo_height()
+        ox, oy = self.origin()
+        for la, lo in pts:
+            x, y = to_world(la, lo, self.zoom, self.T)
+            if not (m <= x - ox <= w - m and m <= y - oy <= h - m):
+                return False
+        return True
+
+    def fit_all(self):
+        """Fit every vehicle now, and keep doing so until the user pans or zooms."""
+        self.autofit, self.fit_count = True, -1
+        self.follow.set(False)
+        if any(v.lat is not None for v in self.snaps):
+            self.update(self.snaps, self.selected)
+
+    def zoom_at(self, x, y, d):
+        nz = max(self.MIN_ZOOM, min(self.MAX_ZOOM, self.zoom + d))
+        if nz == self.zoom:
+            return
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        f = 2.0 ** (nz - self.zoom)
+        wx, wy = (self.cx - w / 2 + x) * f, (self.cy - h / 2 + y) * f   # keep the point under the cursor
+        self.cx, self.cy = wx - x + w / 2, wy - y + h / 2
+        self.zoom = nz
+        self.autofit = False
+        self.redraw()
+
+    def zoom_by(self, d):
+        self.zoom_at(self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2, d)
+
+    # drawing
+    def draw_tiles(self):
+        c, T = self.canvas, self.T
+        c.delete('tile')
+        w, h = c.winfo_width(), c.winfo_height()
+        ox, oy = self.origin()
+        n = 1 << self.zoom
+        self.tiles.begin()
+        for ty in range(max(0, oy // T), min(n - 1, (oy + h) // T) + 1):
+            for tx in range(ox // T, (ox + w) // T + 1):
+                x, y = tx * T - ox, ty * T - oy
+                img = self.tiles.get(self.zoom, tx % n, ty)
+                if img is not None:
+                    c.create_image(x, y, image=img, anchor='nw', tags='tile')
+                else:
+                    c.create_rectangle(x, y, x + T, y + T, fill=TILE_EMPTY, outline=TILE_LINE, tags='tile')
+        c.tag_lower('tile')
+        self.dirty = False
+
+    def draw_vehicles(self):
+        c, s, z, T = self.canvas, self.s, self.zoom, self.T
+        c.delete('veh')
+        ox, oy = self.origin()
+
+        def scr(lat, lon):
+            x, y = to_world(lat, lon, z, T)
+            return x - ox, y - oy
+        shown = [v for v in self.snaps if v.lat is not None]
+        for v in shown:
+            if len(v.trail) > 1:
+                pts = []
+                for p in v.trail:
+                    pts.extend(scr(*p))
+                c.create_line(pts, fill=v.color, width=2 * s, tags='veh')
+        for v in shown:
+            if v.home:
+                x, y = scr(*v.home)
+                r = 7 * s
+                c.create_oval(x - r, y - r, x + r, y + r, outline=v.color, width=1.5 * s, fill=BG, tags='veh')
+                c.create_text(x, y, text='H', fill=v.color, font=self.small, tags='veh')
+        self.hits = []
+        for v in shown:
+            x, y = scr(v.lat, v.lon)
+            self.hits.append((v.inst, x, y))
+            sel = v.inst in self.selected
+            if sel:
+                r = 18 * s
+                c.create_oval(x - r, y - r, x + r, y + r, outline='#ffffff', width=1.5 * s, tags='veh')
+            a = math.radians(v.hdg)
+            ca, sa = math.cos(a), math.sin(a)
+            poly = []
+            for dx, dy in ((0, -13), (8, 9), (0, 4), (-8, 9)):   # arrow pointing north, rotated to heading
+                dx, dy = dx * s, dy * s
+                poly += (x + dx * ca - dy * sa, y + dx * sa + dy * ca)
+            c.create_polygon(poly, fill=v.color, outline='#0d0e10', width=1.5 * s, tags='veh')
+            text = '#%d  %s  %s m' % (v.inst, v.mode, fmt(v.alt, 0)) if sel else '#%d' % v.inst
+            t = c.create_text(x + 16 * s, y - 14 * s, text=text, anchor='w', font=self.font, fill=FG, tags='veh')
+            x0, y0, x1, y1 = c.bbox(t)
+            b = c.create_rectangle(x0 - 4, y0 - 1, x1 + 4, y1 + 1, fill=BG, outline=v.color, tags='veh')
+            c.tag_lower(b, t)
+        self.draw_overlay()
+
+    def draw_overlay(self):
+        c, s = self.canvas, self.s
+        w, h = c.winfo_width(), c.winfo_height()
+        t = c.create_text(w - 6, h - 4, text=MAP_STYLES[self.tiles.style], anchor='se',
+                          font=self.small, fill=DIM, tags='veh')
+        x0, y0, x1, y1 = c.bbox(t)
+        c.tag_lower(c.create_rectangle(x0 - 6, y0 - 2, w, h, fill=BG, outline='', tags='veh'), t)
+        # scale bar: the longest 1/2/5 x 10^k metres that fits in ~110 px
+        lat, _ = from_world(self.cx, self.cy, self.zoom, self.T)
+        mpp = 156543.03392 * 256 / self.T * math.cos(math.radians(lat)) / (1 << self.zoom)
+        target = 110 * s * mpp
+        k = 10 ** math.floor(math.log10(target))
+        m = max(d * k for d in (1, 2, 5) if d * k <= target)
+        px = m / mpp
+        x, y = 14 * s, h - 14 * s
+        c.create_line(x, y - 5 * s, x, y, x + px, y, x + px, y - 5 * s, fill=FG, width=1.5 * s, tags='veh')
+        c.create_text(x + px / 2, y - 4 * s, text='%g km' % (m / 1000) if m >= 1000 else '%g m' % m,
+                      anchor='s', font=self.small, fill=FG, tags='veh')
+        self.draw_wind()
+
+    def draw_wind(self):
+        """Wind dial in the top-right corner: the arrow points the way the wind blows."""
+        wind = self.app.wind
+        if not wind.known:
+            return
+        c, s = self.canvas, self.s
+        r = 28 * s
+        cx, cy = c.winfo_width() - r - 16 * s, r + 14 * s
+        c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=BG, outline=BORDER, width=1.5 * s, tags='veh')
+        c.create_text(cx, cy - r + 8 * s, text='N', fill=DIM, font=self.small, tags='veh')
+        calm = wind.now_speed < 0.05
+        if not calm:
+            a = math.radians(wind.now_dir + 180)
+            dx, dy = math.sin(a) * r * 0.62, -math.cos(a) * r * 0.62
+            c.create_line(cx - dx, cy - dy, cx + dx, cy + dy, arrow='last', fill='#7dd3fc', width=3 * s,
+                          arrowshape=(11 * s, 13 * s, 5 * s), tags='veh')
+        text = 'calm' if calm else 'from %03d°  %.1f m/s' % (round(wind.now_dir) % 360, wind.now_speed)
+        t = c.create_text(c.winfo_width() - 10 * s, cy + r + 8 * s, text=text, anchor='ne', font=self.small,
+                          fill=FG, tags='veh')
+        x0, y0, x1, y1 = c.bbox(t)
+        c.tag_lower(c.create_rectangle(x0 - 5, y0 - 2, x1 + 5, y1 + 2, fill=BG, outline='', tags='veh'), t)
+
+    # mouse
+    def on_press(self, e):
+        self.press = [e.x, e.y, self.cx, self.cy, False]
+
+    def on_drag(self, e):
+        if not self.press:
+            return
+        x0, y0, cx, cy, moved = self.press
+        if not moved and abs(e.x - x0) + abs(e.y - y0) > 3:
+            self.press[4] = True
+            self.autofit = False
+            self.follow.set(False)
+        if self.press[4]:
+            self.cx, self.cy = cx - (e.x - x0), cy - (e.y - y0)
+            self.redraw()
+
+    def on_release(self, e):
+        if self.press and not self.press[4]:
+            ctrl = bool(e.state & 0x4)
+            hit = min(self.hits, key=lambda h: (h[1] - e.x) ** 2 + (h[2] - e.y) ** 2, default=None)
+            if hit and (hit[1] - e.x) ** 2 + (hit[2] - e.y) ** 2 <= (18 * self.s) ** 2:
+                self.app.select_vehicle(hit[0], toggle=ctrl)
+            elif not ctrl:
+                self.app.select_vehicle(None)
+        self.press = None
+
+    def on_motion(self, e):
+        ox, oy = self.origin()
+        lat, lon = from_world(ox + e.x, oy + e.y, self.zoom, self.T)
+        self.coord.configure(text='%.6f, %.6f' % (lat, lon))
+
+# --------------------------------------------------------------------------------------------- app
+
+
+def apply_dark_theme(root, scale):
+    style = ttk.Style(root)
+    style.theme_use('clam')   # the native Windows/macOS themes ignore most colour settings
+    style.configure('.', background=BG, foreground=FG, fieldbackground=FIELD, bordercolor=BORDER,
+                    lightcolor=BORDER, darkcolor=BORDER, troughcolor=PANEL, selectbackground=ACCENT,
+                    selectforeground='#ffffff', insertcolor=FG, arrowcolor=FG, focuscolor=BG)
+    style.map('.', foreground=[('disabled', DIM)])
+    style.configure('Dim.TLabel', foreground=DIM)
+    style.configure('TButton', background=FIELD, padding=(10, 3))
+    style.map('TButton', background=[('disabled', PANEL), ('pressed', BORDER), ('active', HOVER)])
+    style.configure('Accent.TButton', background=ACCENT, foreground='#ffffff', bordercolor=ACCENT)
+    style.map('Accent.TButton', background=[('pressed', ACCENT), ('active', ACCENT_HI)])
+    style.configure('Danger.TButton', background=DANGER, foreground='#ffffff', bordercolor=DANGER)
+    style.map('Danger.TButton', background=[('disabled', PANEL), ('pressed', DANGER), ('active', DANGER_HI)],
+              bordercolor=[('disabled', BORDER)], foreground=[('disabled', DIM)])
+    style.configure('TCheckbutton', indicatorbackground=FIELD, indicatorforeground='#ffffff',
+                    indicatorsize=int(13 * scale))
+    style.map('TCheckbutton', background=[('active', BG)], indicatorbackground=[('selected', ACCENT)])
+    for w in ('TCombobox', 'TSpinbox', 'TEntry'):
+        style.configure(w, fieldbackground=FIELD, background=FIELD, foreground=FG, arrowcolor=FG,
+                        arrowsize=int(12 * scale))
+        style.map(w, fieldbackground=[('readonly', FIELD), ('disabled', PANEL)], background=[('active', HOVER)],
+                  selectbackground=[('readonly', FIELD)], selectforeground=[('readonly', FG)])
+    for opt, val in (('background', FIELD), ('foreground', FG), ('selectBackground', ACCENT),
+                     ('selectForeground', '#ffffff'), ('borderWidth', 0)):
+        root.option_add('*TCombobox*Listbox.' + opt, val)
+    style.configure('Treeview', background=PANEL, fieldbackground=PANEL, foreground=FG, borderwidth=0,
+                    rowheight=int(22 * scale))
+    style.map('Treeview', background=[('selected', ACCENT)], foreground=[('selected', '#ffffff')])
+    style.configure('Treeview.Heading', background=FIELD, foreground=DIM, relief='flat', padding=(4, 2))
+    style.map('Treeview.Heading', background=[('active', HOVER)])
+    style.configure('TLabelframe', background=BG)
+    style.configure('TLabelframe.Label', background=BG, foreground=DIM)
+    style.configure('TNotebook', background=BG, tabmargins=(0, 0, 0, 0))
+    style.configure('TNotebook.Tab', background=PANEL, foreground=DIM, padding=(12, 4))
+    style.map('TNotebook.Tab', background=[('selected', FIELD)], foreground=[('selected', FG)])
+    style.configure('TScrollbar', background=FIELD, troughcolor=PANEL, bordercolor=PANEL, arrowcolor=DIM,
+                    arrowsize=int(12 * scale))
+    style.map('TScrollbar', background=[('active', HOVER)])
+    style.configure('Sash', sashthickness=int(6 * scale), background=BG)
+    root.configure(background=BG)
+
+
+def dark_title_bar(root):
+    """Windows 10 20H1+ / 11: dark window frame to match."""
+    try:
+        import ctypes
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        on = ctypes.c_int(1)
+        for attr in (20, 19):   # DWMWA_USE_IMMERSIVE_DARK_MODE, and its pre-20H1 number
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(on), ctypes.sizeof(on)) == 0:
+                break
+    except Exception:
+        pass
+
+
+Snap = collections.namedtuple('Snap', 'inst sysid color is_plane type mode armed lat lon hdg alt gs '
+                                      'volt batt fix sats home trail')
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.scale = root.winfo_fpixels('1i') / 96.0
+        self.events = queue.Queue()
+        self.fleet = Fleet(self.events)
+        self.launches = []
+        self.selected = set()
+        self.last = {}
+        self.swatches = {}
+        self.wind = Wind()
+        self.wind_t = time.time()
+        atexit.register(self.stop_launches, True)
+
+        root.title('ArduPilot SITL')
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry('%dx%d' % (min(sw - 80, 1440 * self.scale), min(sh - 120, 880 * self.scale)))
+        apply_dark_theme(root, self.scale)
+        if IS_WIN:
+            dark_title_bar(root)
+        self._build()
+        root.protocol('WM_DELETE_WINDOW', self.on_close)
+        self.tick()
+
+    # layout
+    def _build(self):
+        root, s = self.root, self.scale
+        top = ttk.Frame(root, padding=(8, 8, 8, 4))
+        top.pack(fill='x')
+
+        def field(label, widget, pad=12):
+            ttk.Label(top, text=label, style='Dim.TLabel').pack(side='left', padx=(pad, 4))
+            widget.pack(side='left')
+            return widget
+        self.v_vehicle = tk.StringVar(value='copter')
+        field('Vehicle', ttk.Combobox(top, textvariable=self.v_vehicle, values=('copter', 'plane'),
+                                      state='readonly', width=7), 0).bind('<<ComboboxSelected>>', self.on_vehicle)
+        self.v_model = tk.StringVar(value='quad')
+        self.model_cb = field('Model', ttk.Combobox(top, textvariable=self.v_model, values=MODELS['copter'], width=10))
+        self.v_home = tk.StringVar(value='CMAC')
+        field('Home', ttk.Combobox(top, textvariable=self.v_home, values=read_locations(), width=26))
+        self.v_swarm = tk.StringVar(value='1')
+        field('Swarm', ttk.Spinbox(top, from_=1, to=MAX_INSTANCES, textvariable=self.v_swarm, width=4))
+        self.v_spacing = tk.StringVar(value='10')
+        field('Spacing m', ttk.Spinbox(top, from_=1, to=1000, textvariable=self.v_spacing, width=5))
+        self.v_speedup = tk.StringVar(value='1')
+        field('Speedup', ttk.Spinbox(top, from_=1, to=100, textvariable=self.v_speedup, width=4))
+        self.v_inst = tk.StringVar(value='0')
+        field('Instance', ttk.Spinbox(top, from_=0, to=MAX_INSTANCES - 1, textvariable=self.v_inst, width=4))
+        self.v_wipe, self.v_log = tk.BooleanVar(), tk.BooleanVar()
+        ttk.Checkbutton(top, text='Wipe', variable=self.v_wipe).pack(side='left', padx=(14, 0))
+        ttk.Checkbutton(top, text='Log', variable=self.v_log).pack(side='left', padx=(10, 0))
+        self.stop_btn = ttk.Button(top, text='Stop', style='Danger.TButton', command=self.stop_launches,
+                                   state='disabled')
+        self.stop_btn.pack(side='right')
+        ttk.Button(top, text='Start', style='Accent.TButton', command=self.start).pack(side='right', padx=(0, 6))
+
+        self.status = ttk.Label(root, padding=(10, 4), style='Dim.TLabel')
+        self.status.pack(side='bottom', fill='x')
+        self.paned = ttk.PanedWindow(root, orient='horizontal')
+        self.paned.pack(fill='both', expand=True)
+        self.map = MapView(self.paned, self)
+        self.paned.add(self.map.frame, weight=3)
+        side = ttk.Frame(self.paned, padding=(8, 4, 8, 0))
+        self.paned.add(side, weight=1)
+        self.root.after(150, lambda: self.paned.sashpos(0, max(300, self.root.winfo_width() - int(640 * s))))
+
+        vf = ttk.LabelFrame(side, text=' Vehicles ', padding=6)
+        vf.pack(fill='x')
+        cols = ('sys', 'type', 'mode', 'armed', 'alt', 'gs', 'batt', 'gps')
+        tf = ttk.Frame(vf)
+        tf.pack(fill='x')
+        self.tree = ttk.Treeview(tf, columns=cols, selectmode='extended', height=8)
+        for col, text, width, anchor in (('#0', 'Inst', 58, 'w'), ('sys', 'Sysid', 50, 'center'),
+                                         ('type', 'Type', 52, 'w'), ('mode', 'Mode', 96, 'w'),
+                                         ('armed', 'Armed', 60, 'w'), ('alt', 'Alt m', 54, 'e'),
+                                         ('gs', 'GS m/s', 58, 'e'), ('batt', 'Battery', 96, 'w'),
+                                         ('gps', 'GPS', 64, 'w')):
+            self.tree.heading(col, text=text, anchor=anchor)
+            self.tree.column(col, width=int(width * s), anchor=anchor, stretch=col == 'gps')
+        sb = ttk.Scrollbar(tf, orient='vertical', command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        self.tree.bind('<<TreeviewSelect>>', self.on_select)
+        row = ttk.Frame(vf)
+        row.pack(fill='x', pady=(6, 0))
+        ttk.Button(row, text='Select all', command=lambda: self.tree.selection_set(self.tree.get_children())
+                   ).pack(side='left')
+        ttk.Label(row, text='Ctrl/Shift-click for several, or click vehicles on the map',
+                  style='Dim.TLabel').pack(side='left', padx=10)
+
+        cf = ttk.LabelFrame(side, text=' Command selected vehicles ', padding=6)
+        cf.pack(fill='x', pady=(8, 0))
+        r1 = ttk.Frame(cf)
+        r1.pack(fill='x')
+        self.v_mode = tk.StringVar(value='GUIDED')
+        self.mode_cb = ttk.Combobox(r1, textvariable=self.v_mode, values=COPTER_MENU, state='readonly', width=12)
+        self.mode_cb.pack(side='left')
+        ttk.Button(r1, text='Set mode', command=self.cmd_mode).pack(side='left', padx=(6, 0))
+        ttk.Button(r1, text='Arm', command=lambda: self.cmd_arm(True)).pack(side='left', padx=(16, 6))
+        ttk.Button(r1, text='Disarm', command=lambda: self.cmd_arm(False)).pack(side='left')
+        r2 = ttk.Frame(cf)
+        r2.pack(fill='x', pady=(8, 0))
+        ttk.Button(r2, text='Takeoff', command=self.cmd_takeoff).pack(side='left')
+        ttk.Label(r2, text='to', style='Dim.TLabel').pack(side='left', padx=6)
+        self.v_alt = tk.StringVar(value='20')
+        ttk.Spinbox(r2, from_=1, to=1000, textvariable=self.v_alt, width=5).pack(side='left')
+        ttk.Label(r2, text='m     copter: GUIDED + arm + takeoff,  plane: TAKEOFF mode + arm',
+                  style='Dim.TLabel').pack(side='left', padx=6)
+
+        wf = ttk.LabelFrame(side, text=' Wind (all vehicles) ', padding=6)
+        wf.pack(fill='x', pady=(8, 0))
+        w1 = ttk.Frame(wf)
+        w1.pack(fill='x')
+        self.v_wdir, self.v_wspd, self.v_wturb = tk.StringVar(value='0'), tk.StringVar(value='0'), tk.StringVar(value='0')
+        for label, var, hi, inc, unit, width in (('From', self.v_wdir, 359, 15, '°', 5),
+                                                 ('Speed', self.v_wspd, 40, 0.5, 'm/s', 5),
+                                                 ('Turbulence', self.v_wturb, 10, 0.5, 'm/s', 4)):
+            ttk.Label(w1, text=label, style='Dim.TLabel').pack(side='left', padx=(0 if label == 'From' else 14, 4))
+            ttk.Spinbox(w1, from_=0, to=hi, increment=inc, textvariable=var, width=width,
+                        wrap=label == 'From').pack(side='left')
+            ttk.Label(w1, text=unit, style='Dim.TLabel').pack(side='left', padx=(3, 0))
+        w2 = ttk.Frame(wf)
+        w2.pack(fill='x', pady=(8, 0))
+        self.v_vary = tk.BooleanVar()
+        ttk.Checkbutton(w2, text='Vary like real wind (shifts and gusts)', variable=self.v_vary,
+                        command=self.apply_wind).pack(side='left')
+        ttk.Button(w2, text='Calm', command=self.calm_wind).pack(side='right')
+        ttk.Button(w2, text='Random', command=self.random_wind).pack(side='right', padx=6)
+        ttk.Button(w2, text='Apply', command=self.apply_wind).pack(side='right')
+        ttk.Label(wf, text='From = where the wind blows from.  SITL builds wind up to full speed at 60 m.',
+                  style='Dim.TLabel').pack(anchor='w', pady=(6, 0))
+
+        self.notebook = ttk.Notebook(side)
+        self.notebook.pack(fill='both', expand=True, pady=(10, 0))
+        self.msgs = self._textbox('Messages', 'TkDefaultFont')
+        self.out = self._textbox('Launcher output', 'TkFixedFont')
+
+    def _textbox(self, title, font):
+        f = ttk.Frame(self.notebook)
+        t = tk.Text(f, height=10, wrap='word', font=font, state='disabled', relief='flat', borderwidth=0,
+                    highlightthickness=0, padx=8, pady=6, background=PANEL, foreground=FG, insertbackground=FG,
+                    selectbackground=ACCENT, selectforeground='#ffffff')
+        sb = ttk.Scrollbar(f, orient='vertical', command=t.yview)
+        t.configure(yscrollcommand=sb.set)
+        t.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        t.tag_configure('err', foreground=ERR)
+        t.tag_configure('warn', foreground=WARN)
+        t.tag_configure('dim', foreground=DIM)
+        self.notebook.add(f, text=title)
+        return t
+
+    def append(self, text, line, tag=''):
+        at_end = text.yview()[1] > 0.999
+        text.configure(state='normal')
+        text.insert('end', line + '\n', tag)
+        if int(text.index('end-1c').split('.')[0]) > 4000:
+            text.delete('1.0', '1001.0')
+        text.configure(state='disabled')
+        if at_end:
+            text.see('end')
+
+    def msg(self, line, tag=''):
+        self.append(self.msgs, time.strftime('%H:%M:%S  ') + line, tag)
+
+    # launching
+    def on_vehicle(self, _e=None):
+        models = MODELS[self.v_vehicle.get()]
+        self.model_cb['values'] = models
+        self.v_model.set(models[0])
+
+    def busy_instances(self):
+        with self.fleet.lock:
+            busy = set(self.fleet.links)
+        for L in self.launches:
+            if L.running:
+                busy |= L.insts
+        return busy
+
+    def start(self):
+        try:
+            swarm, inst = int(self.v_swarm.get()), int(self.v_inst.get())
+            spacing, speedup = float(self.v_spacing.get()), float(self.v_speedup.get())
+            if not (1 <= swarm <= MAX_INSTANCES and inst >= 0 and spacing > 0 and speedup > 0):
+                raise ValueError
+        except ValueError:
+            messagebox.showerror('ArduPilot SITL', 'Swarm must be 1 to 100, Instance 0 or more, '
+                                                   'and Spacing and Speedup above 0.', parent=self.root)
+            return
+        busy = self.busy_instances()
+        clash = sorted(set(range(inst, inst + swarm)) & busy)
+        if clash:
+            free = next((i for i in range(MAX_INSTANCES - swarm + 1) if not set(range(i, i + swarm)) & busy), None)
+            if free is None or not messagebox.askyesno(
+                    'ArduPilot SITL', 'Instance %s is already running.\n\nStart at instance %d instead?'
+                    % (', '.join(map(str, clash)), free), parent=self.root):
+                return
+            inst = free
+        if inst + swarm > MAX_INSTANCES:
+            messagebox.showerror('ArduPilot SITL', 'The map watches instances 0 to %d: lower Instance or Swarm.'
+                                 % (MAX_INSTANCES - 1), parent=self.root)
+            return
+        vehicle = self.v_vehicle.get()
+        cmd = launch_command(vehicle, self.v_model.get().strip(), self.v_home.get().strip() or 'CMAC', swarm,
+                             spacing, speedup, inst, self.v_wipe.get(), self.v_log.get())
+        try:
+            proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, **POPEN_KW)
+        except OSError as e:
+            messagebox.showerror('ArduPilot SITL', 'Could not start %s:\n%s' % (cmd[0], e), parent=self.root)
+            return
+        label = '%s #%d' % (vehicle, inst) if swarm == 1 else '%s x%d #%d-%d' % (vehicle, swarm, inst, inst + swarm - 1)
+        L = Launch(proc, label, set(range(inst, inst + swarm)))
+        self.launches.append(L)
+        threading.Thread(target=self._pump, args=(L,), daemon=True).start()
+        self.append(self.out, '[%s] %s' % (label, subprocess.list2cmdline(cmd)), 'dim')
+        self.msg('started %s' % label, 'dim')
+        self.v_inst.set(str(inst + swarm))
+        self.map.autofit, self.map.fit_count = True, -1
+        self.stop_btn.configure(state='normal')
+
+    def _pump(self, L):
+        ansi = re.compile(r'\x1b\[[0-9;]*m')
+        for raw in iter(L.proc.stdout.readline, b''):
+            self.events.put(('out', L, ansi.sub('', raw.decode('utf-8', 'replace')).rstrip()))
+        self.events.put(('exit', L, L.proc.wait()))
+
+    def stop_launches(self, wait=False):
+        running = [L for L in self.launches if L.running]
+        for L in running:
+            L.stopped = True
+            if wait:
+                kill_tree(L.proc)
+            else:
+                threading.Thread(target=kill_tree, args=(L.proc,), daemon=True).start()
+
+    def on_close(self):
+        self.fleet.stopping = True
+        self.stop_launches(wait=True)
+        self.root.destroy()
+
+    # vehicles
+    def select_vehicle(self, inst, toggle=False):
+        t = self.tree
+        if inst is None:
+            t.selection_remove(t.selection())
+        elif t.exists(str(inst)):
+            if toggle:
+                t.selection_toggle(str(inst))
+            else:
+                t.selection_set(str(inst))
+                t.see(str(inst))
+
+    def on_select(self, _e=None):
+        self.selected = {int(i) for i in self.tree.selection()}
+        planes = {self.last[i].is_plane for i in self.selected if i in self.last}
+        if planes == {True}:
+            menu = PLANE_MENU
+        elif planes == {True, False}:
+            menu = tuple(m for m in COPTER_MENU if m in PLANE_MENU)
+        else:
+            menu = COPTER_MENU
+        self.mode_cb['values'] = menu
+        if self.v_mode.get() not in menu:
+            self.v_mode.set('GUIDED' if 'GUIDED' in menu else menu[0])
+        self.map.selected = self.selected
+        self.map.draw_vehicles()
+
+    def targets(self):
+        # Read the tree itself: <<TreeviewSelect>> arrives after a programmatic selection change.
+        chosen = sorted(int(i) for i in self.tree.selection())
+        with self.fleet.lock:
+            links = [self.fleet.links[i] for i in chosen
+                     if i in self.fleet.links and self.fleet.links[i].vehicle.sysid is not None]
+        if not links:
+            self.msg('Select one or more vehicles first (in the list or on the map).', 'warn')
+        return links
+
+    def cmd_mode(self):
+        name = self.v_mode.get()
+        for L in self.targets():
+            if not L.set_mode(name):
+                self.msg('#%d has no %s mode' % (L.inst, name), 'warn')
+
+    def cmd_arm(self, arm):
+        for L in self.targets():
+            L.command(MAV_CMD_COMPONENT_ARM_DISARM, 1 if arm else 0)
+
+    def cmd_takeoff(self):
+        try:
+            alt = float(self.v_alt.get())
+            if alt <= 0:
+                raise ValueError
+        except ValueError:
+            self.msg('Takeoff altitude must be a number of metres above 0.', 'warn')
+            return
+        for L in self.targets():
+            threading.Thread(target=L.takeoff, args=(alt,), daemon=True).start()
+
+    # wind
+    def apply_wind(self):
+        try:
+            d, sp, tb = float(self.v_wdir.get()), float(self.v_wspd.get()), float(self.v_wturb.get())
+            if sp < 0 or tb < 0:
+                raise ValueError
+        except ValueError:
+            self.msg('Wind: direction, speed and turbulence must be numbers (speed and turbulence 0 or more).', 'warn')
+            return
+        self.wind.set(d, sp, tb, self.v_vary.get())
+        self.push_wind(turbulence=True)
+        if sp == 0:
+            self.msg('Wind: calm', 'dim')
+        else:
+            self.msg('Wind: from %03d° at %g m/s%s%s' % (round(d) % 360, sp, ', turbulence %g m/s' % tb if tb else '',
+                                                           ', varying' if self.wind.vary else ''), 'dim')
+
+    def random_wind(self):
+        speed = min(15.0, max(1.0, random.lognormvariate(math.log(5), 0.5)))   # mostly 3-8 m/s
+        self.v_wdir.set(str(random.randrange(0, 360, 5)))
+        self.v_wspd.set('%g' % round(speed, 1))
+        self.v_wturb.set('%g' % round(speed * random.uniform(0.1, 0.3), 1))
+        self.apply_wind()
+
+    def calm_wind(self):
+        self.v_wspd.set('0')
+        self.v_wturb.set('0')
+        self.v_vary.set(False)
+        self.apply_wind()
+
+    def push_wind(self, links=None, turbulence=False):
+        if links is None:
+            with self.fleet.lock:
+                links = [L for L in self.fleet.links.values() if L.vehicle.sysid is not None]
+        w = self.wind
+        for L in links:
+            L.set_wind(w.now_dir, w.now_speed, w.turbulence if turbulence else None)
+
+    def wind_from_vehicle(self, name, value):
+        """A vehicle's own SIM_WIND_* value: shown until the user sets wind here."""
+        if self.wind.active:
+            return
+        w = self.wind
+        w.known = True
+        if name == 'SIM_WIND_DIR':
+            w.direction = w.now_dir = value % 360
+            self.v_wdir.set('%g' % round(w.direction))
+        elif name == 'SIM_WIND_SPD':
+            w.speed = w.now_speed = value
+            self.v_wspd.set('%g' % round(value, 1))
+        elif name == 'SIM_WIND_TURB':
+            w.turbulence = value
+            self.v_wturb.set('%g' % round(value, 1))
+
+    # UI loop
+    def tick(self):
+        try:
+            now = time.time()
+            if self.wind.active and now - self.wind_t >= 1.0:
+                self.wind.step(now - self.wind_t)
+                if self.wind.vary:
+                    self.push_wind()
+                self.wind_t = now
+            self.process_events()
+            if self.map.tiles.poll():
+                self.map.dirty = True
+            snaps = self.snapshot()
+            self.last = {v.inst: v for v in snaps}
+            self.update_tree(snaps)
+            self.map.update(snaps, self.selected)
+            self.update_status(snaps)
+        finally:
+            self.root.after(200, self.tick)
+
+    def snapshot(self):
+        out = []
+        with self.fleet.lock:
+            for inst, link in sorted(self.fleet.links.items()):
+                v = link.vehicle
+                if v.sysid is None:
+                    continue
+                out.append(Snap(inst, v.sysid, PALETTE[inst % len(PALETTE)], v.is_plane,
+                                MAV_TYPES.get(v.mav_type, 'type %d' % v.mav_type), v.mode_name(), v.armed,
+                                v.lat, v.lon, v.hdg, v.alt, v.gs, v.volt, v.batt, v.fix, v.sats, v.home,
+                                list(v.trail)))
+        return out
+
+    def swatch(self, color):
+        img = self.swatches.get(color)
+        if img is None:
+            n = int(12 * self.scale)
+            img = self.swatches[color] = tk.PhotoImage(width=n, height=n)
+            img.put(color, to=(0, 0, n, n))
+        return img
+
+    def update_tree(self, snaps):
+        t = self.tree
+        live = set()
+        for v in snaps:
+            iid = str(v.inst)
+            live.add(iid)
+            batt = '' if v.volt is None else '%.1f V' % v.volt + ('' if v.batt is None else '  %d%%' % v.batt)
+            gps = GPS_FIX[v.fix] if v.fix < len(GPS_FIX) else str(v.fix)
+            vals = (v.sysid, v.type, v.mode, 'ARMED' if v.armed else '', fmt(v.alt), fmt(v.gs), batt,
+                    '%s  %d' % (gps, v.sats) if v.fix > 1 else gps)
+            if t.exists(iid):
+                t.item(iid, values=vals)
+            else:
+                index = sum(1 for c in t.get_children() if int(c) < v.inst)
+                t.insert('', index, iid=iid, text=' %d' % v.inst, image=self.swatch(v.color), values=vals)
+        for iid in t.get_children():
+            if iid not in live:
+                t.delete(iid)
+
+    def update_status(self, snaps):
+        running = sum(L.running for L in self.launches)
+        self.stop_btn.configure(state='normal' if running else 'disabled')
+        tiles = ' (offline: no map tiles)' if self.map.tiles.online is False else ''
+        self.status.configure(text='%d vehicle%s   \u00b7   %d launch%s running from here%s' % (
+            len(snaps), '' if len(snaps) == 1 else 's', running, '' if running == 1 else 'es', tiles))
+
+    def process_events(self):
+        while True:
+            try:
+                ev = self.events.get_nowait()
+            except queue.Empty:
+                return
+            kind = ev[0]
+            if kind == 'out':
+                self.append(self.out, '[%s] %s' % (ev[1].label, ev[2]))
+            elif kind == 'exit':
+                L, code = ev[1], ev[2]
+                bad = code != 0 and not L.stopped
+                note = 'stopped' if L.stopped else 'exited with code %s' % code
+                self.append(self.out, '[%s] %s' % (L.label, note), 'err' if bad else 'dim')
+                self.msg('%s %s%s' % (L.label, note, ' (see Launcher output)' if bad else ''), 'err' if bad else 'dim')
+            elif kind == 'hello':
+                self.msg('#%d connected (sysid %d)' % (ev[1], ev[2]), 'dim')
+                with self.fleet.lock:
+                    link = self.fleet.links.get(ev[1])
+                if link and self.wind.active:      # vehicles started later get the same wind
+                    self.push_wind([link], turbulence=True)
+                elif link:                         # show the wind it already has (SITL keeps params)
+                    for name in ('SIM_WIND_DIR', 'SIM_WIND_SPD', 'SIM_WIND_TURB'):
+                        link.request_param(name)
+            elif kind == 'param':
+                self.wind_from_vehicle(ev[2], ev[3])
+            elif kind == 'gone':
+                self.msg('#%d disconnected' % ev[1], 'dim')
+            elif kind == 'text':
+                inst, sev, text = ev[1:]
+                self.msg('#%d %s' % (inst, text), 'err' if sev <= 3 else 'warn' if sev == 4 else '')
+            elif kind == 'ack':
+                inst, cmd, res = ev[1:]
+                if cmd == MAV_CMD_SET_MESSAGE_INTERVAL and res == 0:
+                    continue
+                name = CMD_NAMES.get(cmd, 'Command %d' % cmd)
+                result = MAV_RESULTS[res] if res < len(MAV_RESULTS) else 'result %d' % res
+                self.msg('#%d %s: %s' % (inst, name, result), '' if res in (0, 5) else 'err')
+            elif kind == 'note':
+                inst, text, tag = ev[1:]
+                self.msg('#%d %s' % (inst, text), tag)
+
+
+def main():
+    if IS_WIN:
+        try:   # crisp text on high-DPI screens
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == '__main__':
+    main()

@@ -42,6 +42,44 @@ cd ardupilot-sitl
 ./sitl.sh copter --swarm 5
 ```
 
+## GUI
+
+![SITL GUI: two planes circling and three copters hovering at Woodley, in varying wind](docs/sitl-gui.png)
+
+```bash
+.\sitl.ps1               # Windows: either launcher, run with no arguments, opens the GUI
+./sitl.sh                # Linux
+```
+
+Run with no arguments, the launchers first install what the GUI needs and is missing: Python 3 (Windows, with
+`winget`) or python3 and python3-tk (Linux, with apt, dnf, pacman or zypper), plus Pillow for faster satellite
+tiles. The GUI itself is `sitl_gui.py` (`py sitl_gui.py` / `python3 sitl_gui.py`); it uses only Python 3.8+
+with tkinter, and Pillow when it's there. It:
+
+- starts copter/plane vehicles and swarms through `sitl.ps1` / `sitl.sh`, with the same options as the command
+  line; **Stop**, or closing the window, stops them
+- finds every SITL instance on the machine however it was started (instances 0-99, through SERIAL2 TCP `5763+10N`,
+  so a GCS can still use 5760 and UDP 14550) and shows them on a map with heading, trail and home, plus a list
+  with mode, armed state, altitude, speed, battery and GPS
+- sends mode changes, arm/disarm and a one-click takeoff to the selected vehicles (copter: GUIDED, arm, takeoff;
+  plane: TAKEOFF mode and arm, climbing to the given altitude)
+- sets the wind for every vehicle (`SIM_WIND_DIR`, `SIM_WIND_SPD`, `SIM_WIND_TURB`): a steady wind, a random one,
+  or one that varies like real wind, shifting direction, drifting in speed and gusting every half minute or so;
+  vehicles started later get the same wind
+- shows each vehicle's messages (PreArm failures and so on) and the launcher output
+
+Notes:
+
+- The mode list only offers modes that fly without sticks: SITL's throttle stick rests at minimum, so a copter put
+  in LOITER, ALT_HOLD or CIRCLE sinks to the ground.
+- Wind direction is where the wind blows from. SITL's default profile builds the wind up from nothing at the
+  ground to full speed at 60 m (`SIM_WIND_T`, `SIM_WIND_T_ALT`). Like any parameter, the wind is saved in each
+  instance's eeprom, so it is still there next launch unless changed (Calm) or wiped (`-Wipe`).
+- The map is Esri World Imagery (satellite) or OpenStreetMap (streets), cached in `.cache/tiles`. Tk can't decode
+  Esri's JPEG tiles, so without Pillow Esri renders each tile as a PNG, which makes the first load of an area slower.
+- Each instance takes SITL RC input on UDP `5501+10N`. If another program already holds one of those ports (a ground
+  station on 5601, say, which is instance 10's), that vehicle won't arm: "RC not found".
+
 ## Options
 
 | Windows | Linux | Default | |

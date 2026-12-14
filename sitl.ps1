@@ -4,6 +4,7 @@
   On Linux use ./sitl.sh instead (same options, GNU-style: --home, --speedup, ...).
 
 .EXAMPLE
+  .\sitl.ps1                    # no arguments: open the GUI (sitl_gui.py)
   .\sitl.ps1 copter
   .\sitl.ps1 plane -Speedup 5
   .\sitl.ps1 copter -Instance 1 -Wipe
@@ -14,7 +15,8 @@
   .\sitl.ps1 plane -Swarm 3 -Home Woodley -Spacing 20
 #>
 param(
-  [Parameter(Mandatory, Position = 0)]
+  # Leave out, with no other arguments, to open the GUI instead.
+  [Parameter(Position = 0)]
   [ValidateSet('copter', 'plane')]
   [string]$Vehicle,
 
@@ -57,6 +59,69 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $inv = [cultureinfo]::InvariantCulture
+
+# No arguments: open the GUI (sitl_gui.py) in its own window and return, after installing
+# what it needs: Python 3.8+ with tkinter, and Pillow for faster satellite map tiles.
+# (sitl.sh does the same on Linux.)
+function Invoke-Py($py, [string[]]$PyArgs) {
+  # Exit code of a Python run; output shown only with -Verbose. Never throws on stderr.
+  $ErrorActionPreference = 'Continue'
+  $pre = @(if ($py.Name -eq 'py.exe') { '-3' })
+  & $py.Source @pre @PyArgs 2>&1 | Write-Verbose
+  $LASTEXITCODE
+}
+
+function Test-PyModule($py, [string]$module) {
+  (Invoke-Py $py '-c', "import importlib.util as u, sys; sys.exit(u.find_spec('$module') is None)") -eq 0
+}
+
+function Find-Python {
+  # The py launcher first, then python, then per-user installs not on PATH yet;
+  # never the Microsoft Store placeholders in WindowsApps.
+  $candidates = @('py', 'python') + @(Get-ChildItem "$env:LOCALAPPDATA\Programs\Python\Launcher\py.exe",
+    "$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe" -ErrorAction SilentlyContinue |
+    Sort-Object FullName -Descending | ForEach-Object FullName)
+  foreach ($c in $candidates) {
+    $cmd = Get-Command $c -CommandType Application -ErrorAction SilentlyContinue |
+      Where-Object { $_.Source -notmatch '\\WindowsApps\\' } | Select-Object -First 1
+    if ($cmd -and (Invoke-Py $cmd '-c', 'import sys; sys.exit(sys.version_info < (3, 8))') -eq 0) { return $cmd }
+  }
+}
+
+if (-not $Vehicle) {
+  if ($PSBoundParameters.Count) { throw 'Name a vehicle (copter or plane), or run with no arguments to open the GUI.' }
+  $py = Find-Python
+  if (-not $py) {
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+      throw 'The GUI needs Python 3.8+: install it from https://www.python.org/downloads/ and run this again.'
+    }
+    Write-Host 'Installing Python 3 for the GUI (one-time, with winget) ...' -ForegroundColor Cyan
+    $wingetArgs = 'install', '--exact', '--id', 'Python.Python.3.13', '--silent',
+      '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity'
+    winget @wingetArgs --scope user        # no admin rights needed
+    if ($LASTEXITCODE) { winget @wingetArgs }
+    # winget puts Python on PATH for new shells only.
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $py = Find-Python
+    if (-not $py) { throw 'Installing Python failed: install it from https://www.python.org/downloads/ and run this again.' }
+  }
+  if (-not (Test-PyModule $py 'tkinter')) {
+    throw "$($py.Source) has no tkinter: rerun its installer, choose Modify and tick 'tcl/tk and IDLE'."
+  }
+  if (-not (Test-PyModule $py 'PIL')) {
+    Write-Host 'Installing Pillow for faster satellite map tiles (one-time) ...' -ForegroundColor Cyan
+    if (Invoke-Py $py '-m', 'pip', 'install', '--user', '--quiet', '--disable-pip-version-check', 'pillow') {
+      Write-Host '  Pillow did not install; the GUI works without it, satellite tiles just load slower.' -ForegroundColor Yellow
+    }
+  }
+  # pyw.exe / pythonw.exe run the GUI without a console window.
+  $pyw = Join-Path (Split-Path $py.Source) ($py.Name -replace '\.exe$', 'w.exe')
+  if (-not (Test-Path $pyw)) { $pyw = $py.Source }
+  $pre = @(if ($py.Name -eq 'py.exe') { '-3' })
+  Start-Process -FilePath $pyw -ArgumentList ($pre + ('"' + (Join-Path $PSScriptRoot 'sitl_gui.py') + '"')) -WorkingDirectory $PSScriptRoot
+  Write-Host 'Opened the SITL GUI.'
+  return
+}
 $dir = Join-Path $PSScriptRoot $Vehicle
 $exe = Join-Path $dir $(if ($Vehicle -eq 'copter') { 'ArduCopter.exe' } else { 'ArduPlane.exe' })
 $defaults = Join-Path $dir "$Vehicle.parm"

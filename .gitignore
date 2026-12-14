@@ -9,3 +9,6 @@ plane/arduplane
 
 # ArduPilot source tree used by sitl.sh to build on aarch64
 .build/
+
+# map tile cache of sitl_gui.py
+.cache/

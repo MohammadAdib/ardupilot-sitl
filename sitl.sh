@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Launch ArduPilot SITL on Linux for copter or plane (counterpart of sitl.ps1).
 #
+#   ./sitl.sh                                      # no arguments: open the GUI (sitl_gui.py)
 #   ./sitl.sh copter
 #   ./sitl.sh plane --speedup 5
 #   ./sitl.sh copter --instance 1 --wipe
@@ -25,6 +26,7 @@ usage() {
   cat <<EOF
 Usage: $0 {copter|plane} [options] [-- extra SITL args]
   (sitl.ps1-style -Home, -Speedup, -WaitForGcs ... also accepted)
+  With no arguments, opens the GUI (sitl_gui.py).
 
   --model M         SITL physics model (default: quad for copter, plane for plane)
   --home LOC        lat,lon,alt,hdg or a name from autotest/locations.txt (default: CMAC)
@@ -47,7 +49,63 @@ EOF
 
 die() { echo "error: $*" >&2; exit 1; }
 
-[[ $# -ge 1 ]] || { usage >&2; exit 1; }
+# No arguments: open the GUI (sitl_gui.py) in its own window and return, after installing
+# what it needs: Python 3.8+ with tkinter, and Pillow for faster satellite map tiles.
+# (sitl.ps1 does the same on Windows.)
+has_python() { command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; }
+has_module() { has_python && python3 -c "import importlib.util as u, sys; sys.exit(u.find_spec('$1') is None)" 2>/dev/null; }
+
+# Installs packages, given as their apt names, with the system package manager.
+# (pip can't: Debian, Ubuntu and Raspberry Pi OS block it for the system Python.)
+install_pkgs() {
+  local sudo=() names=() p
+  [[ $EUID -eq 0 ]] || sudo=(sudo)
+  for p in "$@"; do
+    if command -v apt-get >/dev/null; then names+=("$p")
+    elif command -v dnf >/dev/null; then
+      case "$p" in python3-tk) names+=(python3-tkinter) ;; python3-pil) names+=(python3-pillow) ;; *) names+=("$p") ;; esac
+    elif command -v pacman >/dev/null; then
+      case "$p" in python3) names+=(python) ;; python3-tk) names+=(tk) ;; python3-pil) names+=(python-pillow) ;; esac
+    elif command -v zypper >/dev/null; then
+      case "$p" in python3-pil) names+=(python3-Pillow) ;; *) names+=("$p") ;; esac
+    else
+      return 1
+    fi
+  done
+  if command -v apt-get >/dev/null; then
+    ${sudo[@]+"${sudo[@]}"} apt-get update -qq && ${sudo[@]+"${sudo[@]}"} apt-get install -y -qq "${names[@]}"
+  elif command -v dnf >/dev/null; then ${sudo[@]+"${sudo[@]}"} dnf install -y "${names[@]}"
+  elif command -v pacman >/dev/null; then ${sudo[@]+"${sudo[@]}"} pacman -S --needed --noconfirm "${names[@]}"
+  else ${sudo[@]+"${sudo[@]}"} zypper install -y "${names[@]}"
+  fi
+}
+
+open_gui() {
+  [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] ||
+    die "no display to open the GUI on (an SSH session?); launch a vehicle directly instead: $0 copter"
+  local need=()
+  has_python || need+=(python3)
+  has_module tkinter || need+=(python3-tk)
+  if (( ${#need[@]} )); then
+    printf '\033[36mInstalling %s for the GUI (one-time) ...\033[0m\n' "${need[*]}"
+    install_pkgs "${need[@]}" || true
+    has_module tkinter || die "the GUI needs Python 3.8+ with tkinter: install python3 and python3-tk, then run this again"
+  fi
+  if ! has_module PIL; then
+    printf '\033[36mInstalling Pillow for faster satellite map tiles (one-time) ...\033[0m\n'
+    install_pkgs python3-pil ||
+      printf '\033[33m  Pillow did not install; the GUI works without it, satellite tiles just load slower.\033[0m\n'
+  fi
+  python3 -c 'import tkinter; tkinter.Tk().destroy()' 2>/dev/null ||
+    die "tkinter can't open a window on display ${DISPLAY:-$WAYLAND_DISPLAY}"
+  nohup python3 "$root/sitl_gui.py" </dev/null >/dev/null 2>&1 &
+  echo "Opened the SITL GUI."
+}
+
+if [[ $# -eq 0 ]]; then
+  open_gui
+  exit 0
+fi
 case "$1" in
   copter) vehicle=copter; bin_name=arducopter; fw_dir=Copter; model=quad ;;
   plane)  vehicle=plane;  bin_name=arduplane;  fw_dir=Plane;  model=plane ;;
