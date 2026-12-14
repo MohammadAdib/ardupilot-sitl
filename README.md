@@ -106,7 +106,8 @@ Notes:
 | `-Wipe` | `--wipe` | | reset params to defaults |
 | `-Log` | `--log` | off | write dataflash logs (`.BIN`) to `<vehicle>/runN/logs`; off by default since they grow by tens of MB per flight |
 | `-WaitForGcs` | `--wait-for-gcs` | | hold boot until something connects on TCP |
-| `-UdpOut` | `--udp-out` | `127.0.0.1:14550+10N` (swarm: `127.0.0.1:14550` for all) | `''` to disable |
+| `-UdpOut` | `--udp-out` | `127.0.0.1:14550+10N` (swarm: `127.0.0.1:14550` for all) | `host:port` to stream MAVLink to; `''` or `off` to disable |
+| `-TcpPort` | `--tcp-port` | `5760+10N` | the TCP port a GCS connects to (SERIAL0), 1024-65535; each further swarm vehicle +10 |
 | `-ExtraArgs a,b` | `-- a b` | | passed straight to the SITL binary |
 | | `--bin PATH` | downloaded binary | use your own build, e.g. `ardupilot/build/sitl/bin/arducopter` |
 | | `--update` | | re-download the Linux binary |
@@ -134,6 +135,9 @@ the same spot unless you pass `-- --sysid N` and different `--home` values.
 ## Connecting
 
 Connect a GCS to TCP `127.0.0.1:5760` (+10N) or listen on UDP `14550` (+10N). TCP 5763 (+10N) is SERIAL2.
+`-TcpPort` / `--tcp-port` moves the TCP port and `-UdpOut` / `--udp-out` the UDP stream (another port, another
+machine's address, or `off`); the GUI has both as **GCS TCP port** and **UDP out**. SERIAL2 stays put, so the GUI
+still finds the vehicles.
 
 Named locations are resolved by the scripts themselves: the binary only reads the `locations.txt` compiled into it.
 

@@ -486,9 +486,10 @@ class Launch:
         return self.proc.poll() is None
 
 
-def launch_command(vehicle, model, home, swarm, spacing, speedup, inst, wipe, log):
+def launch_command(vehicle, model, home, swarm, spacing, speedup, inst, wipe, log, tcp_port='', udp_out=''):
+    """tcp_port / udp_out: '' for the launcher's defaults (5760+10N; 127.0.0.1:14550...), udp_out 'off' for none."""
     opts = [('Model', model), ('Home', home), ('Swarm', swarm), ('Spacing', '%g' % spacing),
-            ('Speedup', '%g' % speedup), ('Instance', inst)]
+            ('Speedup', '%g' % speedup), ('Instance', inst), ('TcpPort', tcp_port), ('UdpOut', udp_out)]
     if IS_WIN:
         cmd = ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
                os.path.join(ROOT, 'sitl.ps1'), vehicle]
@@ -1127,9 +1128,11 @@ class App:
         root, s = self.root, self.scale
         top = ttk.Frame(root, padding=(8, 8, 8, 4))
         top.pack(fill='x')
+        ports = ttk.Frame(root, padding=(8, 0, 8, 4))
+        ports.pack(fill='x')
 
-        def field(label, widget, pad=12):
-            ttk.Label(top, text=label, style='Dim.TLabel').pack(side='left', padx=(pad, 4))
+        def field(label, widget, pad=12, parent=top):
+            ttk.Label(parent, text=label, style='Dim.TLabel').pack(side='left', padx=(pad, 4))
             widget.pack(side='left')
             return widget
         self.v_vehicle = tk.StringVar(value='plane')
@@ -1154,6 +1157,18 @@ class App:
                                    state='disabled')
         self.stop_btn.pack(side='right')
         ttk.Button(top, text='Start', style='Accent.TButton', command=self.start).pack(side='right', padx=(0, 6))
+
+        # Where a GCS reaches the vehicles started here (the GUI itself uses SERIAL2, 5763+10N).
+        self.v_tcp = tk.StringVar(value='auto')
+        field('GCS TCP port', ttk.Combobox(ports, textvariable=self.v_tcp, values=('auto', '5760', '5800', '6000'),
+                                           width=7), 0, ports)
+        ttk.Label(ports, text='first vehicle, +10 per swarm vehicle; auto = 5760 + 10 x instance',
+                  style='Dim.TLabel').pack(side='left', padx=(6, 0))
+        self.v_udp = tk.StringVar(value='auto')
+        field('UDP out', ttk.Combobox(ports, textvariable=self.v_udp, width=18, values=(
+            'auto', 'off', '127.0.0.1:14550', '127.0.0.1:14551', '127.0.0.1:14560')), 28, ports)
+        ttk.Label(ports, text='host:port, or off; auto = 127.0.0.1:14550 (+10 x instance if alone)',
+                  style='Dim.TLabel').pack(side='left', padx=(6, 0))
 
         self.status = ttk.Label(root, padding=(10, 4), style='Dim.TLabel')
         self.status.pack(side='bottom', fill='x')
@@ -1307,9 +1322,12 @@ class App:
             messagebox.showerror('ArduPilot SITL', 'The map watches instances 0 to %d: lower Instance or Swarm.'
                                  % (MAX_INSTANCES - 1), parent=self.root)
             return
+        tcp, udp = self.port_settings(swarm)
+        if tcp is None:
+            return
         vehicle = self.v_vehicle.get()
         cmd = launch_command(vehicle, self.v_model.get().strip(), self.v_home.get().strip() or DEFAULT_HOME, swarm,
-                             spacing, speedup, inst, self.v_wipe.get(), self.v_log.get())
+                             spacing, speedup, inst, self.v_wipe.get(), self.v_log.get(), tcp, udp)
         try:
             proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, **POPEN_KW)
@@ -1323,8 +1341,35 @@ class App:
         self.append(self.out, '[%s] %s' % (label, subprocess.list2cmdline(cmd)), 'dim')
         self.msg('started %s' % label, 'dim')
         self.v_inst.set(str(inst + swarm))
+        if tcp:                       # next launch: the ports after these, not the same ones
+            self.v_tcp.set(str(int(tcp) + 10 * swarm))
         self.map.autofit, self.map.fit_count = True, -1
         self.stop_btn.configure(state='normal')
+
+    def port_settings(self, swarm):
+        """The GCS TCP port and UDP out to launch with ('' = launcher default), or (None, None) after an error."""
+        tcp = self.v_tcp.get().strip().lower()
+        if tcp in ('', 'auto'):
+            tcp = ''
+        elif not tcp.isdigit() or not 1024 <= int(tcp) <= 65535 - 10 * (swarm - 1):
+            messagebox.showerror('ArduPilot SITL', 'GCS TCP port must be auto, or a port from 1024 to %d '
+                                 '(each further swarm vehicle takes the port 10 above).' % (65535 - 10 * (swarm - 1)),
+                                 parent=self.root)
+            return None, None
+        udp = self.v_udp.get().strip()
+        if udp.lower() in ('', 'auto'):
+            udp = ''
+        elif udp.lower() in ('off', 'none'):
+            udp = 'off'
+        else:
+            if udp.isdigit():
+                udp = '127.0.0.1:' + udp
+            m = re.fullmatch(r'[A-Za-z0-9.\-]+:(\d{1,5})', udp)
+            if not m or not 1 <= int(m.group(1)) <= 65535:
+                messagebox.showerror('ArduPilot SITL', 'UDP out must be auto, off, a port, or host:port '
+                                     '(e.g. 127.0.0.1:14550 or 192.168.1.20:14550).', parent=self.root)
+                return None, None
+        return tcp, udp
 
     def _pump(self, L):
         ansi = re.compile(r'\x1b\[[0-9;]*m')

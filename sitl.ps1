@@ -48,8 +48,13 @@ param(
   [switch]$Log,
 
   # Extra UDP stream for GCS apps that listen on 14550. Default: 127.0.0.1:14550+10*Instance,
-  # or 127.0.0.1:14550 for every vehicle of a swarm (one GCS sees all). Set to '' to disable.
+  # or 127.0.0.1:14550 for every vehicle of a swarm (one GCS sees all). '' or off to disable.
   [string]$UdpOut,
+
+  # GCS TCP port (SERIAL0) of the first vehicle; each further swarm vehicle gets the next +10.
+  # Default: 5760 + 10*Instance.
+  [ValidateRange(1024, 65535)]
+  [int]$TcpPort,
 
   # Hold the sim at boot until a GCS connects to the TCP port (SITL's stock behavior).
   [switch]$WaitForGcs,
@@ -133,6 +138,13 @@ if (-not $Model) { $Model = if ($Vehicle -eq 'copter') { 'quad' } else { 'plane'
 if (-not $PSBoundParameters.ContainsKey('UdpOut')) {
   $UdpOut = if ($Swarm -gt 1) { '127.0.0.1:14550' } else { "127.0.0.1:$(14550 + 10 * $Instance)" }
 }
+if ($UdpOut -in 'off', 'none') { $UdpOut = '' }
+if (-not $TcpPort) { $TcpPort = 5760 + 10 * $Instance }
+if ($TcpPort + 10 * ($Swarm - 1) -gt 65535) { throw "-TcpPort $TcpPort leaves no room for $Swarm vehicles 10 ports apart" }
+
+# GCS TCP port of instance $inst. SITL takes a tcp: number of 1024 or more as the port itself
+# (smaller ones are offsets from 5760 + 10*instance).
+function Get-TcpPort([int]$inst) { $TcpPort + 10 * ($inst - $Instance) }
 
 # The binary only knows the locations.txt baked into its ROMFS, so resolve names
 # from our own copy (like sim_vehicle.py does) and pass coordinates.
@@ -159,7 +171,7 @@ function Get-SwarmHome([int]$k) {
 
 function Get-SitlArgs([int]$inst, [string]$loc, [int]$sysid) {
   $a = @('-M', $Model, '-O', $loc, '-s', $Speedup.ToString($inv), '-I', $inst, '--defaults', $defaults,
-    '--serial0', $(if ($WaitForGcs) { 'tcp:0:wait' } else { 'tcp:0' }))
+    '--serial0', "tcp:$(Get-TcpPort $inst)$(if ($WaitForGcs) { ':wait' })")
   if ($sysid) { $a += @('--sysid', $sysid) }
   if ($Wipe) { $a += '-w' }
   if ($UdpOut) { $a += @('--serial1', "udpclient:$UdpOut") }
@@ -175,7 +187,7 @@ function New-RunDir([int]$inst) {
 
 if ($Swarm -eq 1) {
   $runDir = New-RunDir $Instance
-  $tcp = 5760 + 10 * $Instance
+  $tcp = Get-TcpPort $Instance
   Write-Host "ArduPilot SITL: $Vehicle (model $Model), instance $Instance" -ForegroundColor Cyan
   Write-Host "  Home        : $Location"
   Write-Host "  MAVLink TCP : 127.0.0.1:$tcp (SERIAL0)"
@@ -209,7 +221,7 @@ try {
       -RedirectStandardOutput (Join-Path $runDir 'sitl.log') -RedirectStandardError (Join-Path $runDir 'sitl.err.log')
     $null = $p.Handle   # hold a handle, or ExitCode reads empty once the process has exited
     $procs += [pscustomobject]@{ Instance = $inst; Process = $p; Reported = $false }
-    Write-Host ('  {0,-4} {1,-6} {2,-16} {3}' -f $inst, ($inst + 1), "127.0.0.1:$(5760 + 10 * $inst)", $loc)
+    Write-Host ('  {0,-4} {1,-6} {2,-16} {3}' -f $inst, ($inst + 1), "127.0.0.1:$(Get-TcpPort $inst)", $loc)
   }
   Write-Host "`n  Logs: $Vehicle\runN\sitl.log   Ctrl+C to stop all`n"
 

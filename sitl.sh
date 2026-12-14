@@ -39,7 +39,9 @@ Usage: $0 [copter|plane] [options] [-- extra SITL args]
   --wipe            reset parameters/eeprom to defaults
   --log             write dataflash logs (.BIN) to <vehicle>/runN/logs (default: off)
   --udp-out ADDR    extra MAVLink UDP stream (default: 127.0.0.1:14550+10N, or
-                    127.0.0.1:14550 for every swarm vehicle; '' to disable)
+                    127.0.0.1:14550 for every swarm vehicle; '' or off to disable)
+  --tcp-port P      GCS TCP port (SERIAL0) of the first vehicle, +10 for each further
+                    swarm vehicle (default: 5760+10N)
   --wait-for-gcs    hold boot until a GCS connects on TCP
   --bin PATH        use this SITL binary instead of the downloaded one
   --update          re-download the Linux binary
@@ -129,6 +131,7 @@ log=0
 wait_gcs=0
 udp_out=
 udp_out_set=0
+tcp_port=
 bin=
 update=0
 build=0
@@ -148,6 +151,7 @@ while [[ $# -gt 0 ]]; do
     swarm)             need "$@"; swarm="$2"; shift 2 ;;
     spacing)           need "$@"; spacing="$2"; shift 2 ;;
     udpout)            need "$@"; udp_out="$2"; udp_out_set=1; shift 2 ;;
+    tcpport)           need "$@"; tcp_port="$2"; shift 2 ;;
     bin)               need "$@"; bin="$2"; shift 2 ;;
     wipe)              wipe=1; shift ;;
     log)               log=1; shift ;;
@@ -165,6 +169,14 @@ done
 if [[ $udp_out_set -eq 0 ]]; then
   if (( swarm > 1 )); then udp_out=127.0.0.1:14550; else udp_out="127.0.0.1:$((14550 + 10 * instance))"; fi
 fi
+[[ "$udp_out" == off || "$udp_out" == none ]] && udp_out=
+[[ -n "$tcp_port" ]] || tcp_port=$((5760 + 10 * instance))
+[[ "$tcp_port" =~ ^[0-9]+$ ]] && (( tcp_port >= 1024 && tcp_port <= 65535 )) || die "--tcp-port must be 1024..65535"
+(( tcp_port + 10 * (swarm - 1) <= 65535 )) || die "--tcp-port $tcp_port leaves no room for $swarm vehicles 10 ports apart"
+
+# GCS TCP port of instance $1. SITL takes a tcp: number of 1024 or more as the port itself
+# (smaller ones are offsets from 5760 + 10*instance).
+tcp_port_for() { echo $((tcp_port + 10 * ($1 - instance))); }
 
 dir="$root/$vehicle"
 defaults="$dir/$vehicle.parm"
@@ -275,8 +287,9 @@ swarm_home() {
 
 # Sets args=() for instance $1 at home $2, with MAVLink sysid $3 (0 = leave as is).
 sitl_args() {
-  local serial0=tcp:0
-  [[ $wait_gcs -eq 1 ]] && serial0=tcp:0:wait
+  local serial0
+  serial0="tcp:$(tcp_port_for "$1")"
+  [[ $wait_gcs -eq 1 ]] && serial0+=:wait
   args=(-M "$model" -O "$2" -s "$speedup" -I "$1" --defaults "$defaults" --serial0 "$serial0")
   [[ $3 -ne 0 ]] && args+=(--sysid "$3")
   [[ $wipe -eq 1 ]] && args+=(-w)
@@ -290,7 +303,7 @@ run_dir_for() { run_dir="$dir/run$1"; mkdir -p "$run_dir"; }
 if (( swarm == 1 )); then
   sitl_args "$instance" "$location" 0
   run_dir_for "$instance"
-  tcp=$((5760 + 10 * instance))
+  tcp=$(tcp_port_for "$instance")
   printf '\033[36mArduPilot SITL: %s (model %s), instance %s\033[0m\n' "$vehicle" "$model" "$instance"
   echo "  Home        : $location"
   echo "  MAVLink TCP : 127.0.0.1:$tcp (SERIAL0)"
@@ -329,7 +342,7 @@ for (( k = 0; k < swarm; k++ )); do
   ( cd "$run_dir" && exec "$bin" "${args[@]}" ) > "$run_dir/sitl.log" 2>&1 < /dev/null &
   pids+=($!)
   insts+=("$inst")
-  printf '  %-4s %-6s %-16s %s\n' "$inst" $((inst + 1)) "127.0.0.1:$((5760 + 10 * inst))" "$home"
+  printf '  %-4s %-6s %-16s %s\n' "$inst" $((inst + 1)) "127.0.0.1:$(tcp_port_for "$inst")" "$home"
 done
 echo
 echo "  Logs: $vehicle/runN/sitl.log   Ctrl+C to stop all"
