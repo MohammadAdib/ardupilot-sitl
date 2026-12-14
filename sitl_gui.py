@@ -478,7 +478,8 @@ class Launch:
 
     def __init__(self, proc, label, insts):
         self.proc, self.label, self.insts = proc, label, insts
-        self.stopped = False
+        self.stopped = False   # stopped on purpose: its exit isn't an error
+        self.killed = set()    # its vehicles stopped one by one
 
     @property
     def running(self):
@@ -525,6 +526,55 @@ def kill_tree(proc):
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+
+
+INSTANCE_ARG = re.compile(r'(?:^|\s)(?:-I|--instance)[\s=]+(\d+)(?=\s|$)')
+
+
+def sitl_pids(inst):
+    """PIDs of the SITL process of instance inst that sitl.ps1 / sitl.sh started from this folder.
+
+    Other simulators on the machine (another copy of SITL, a GCS's own) never match: on Windows
+    the binary must be this folder's, on Linux the process must run in this folder's runN.
+    """
+    pids = []
+    if IS_WIN:
+        query = ("Get-CimInstance Win32_Process -Filter \"Name='ArduCopter.exe' or Name='ArduPlane.exe'\" | "
+                 "ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.ExecutablePath, $_.CommandLine }")
+        out = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', query],
+                             capture_output=True, text=True, timeout=30,
+                             creationflags=subprocess.CREATE_NO_WINDOW).stdout
+        here = os.path.normcase(os.path.join(ROOT, ''))
+        for line in out.splitlines():
+            pid, exe, cmd = (line.split('|', 2) + ['', ''])[:3]
+            m = INSTANCE_ARG.search(cmd)
+            if pid.isdigit() and m and int(m.group(1)) == inst and os.path.normcase(exe).startswith(here):
+                pids.append(int(pid))
+    else:
+        run_dirs = {os.path.realpath(os.path.join(ROOT, v, 'run%d' % inst)) for v in ('copter', 'plane')}
+        for pid in filter(str.isdigit, os.listdir('/proc')):
+            try:
+                if os.path.realpath(os.readlink('/proc/%s/cwd' % pid)) not in run_dirs:
+                    continue
+                with open('/proc/%s/cmdline' % pid, 'rb') as f:
+                    cmd = f.read().replace(b'\0', b' ').decode('utf-8', 'replace')
+            except OSError:
+                continue
+            m = INSTANCE_ARG.search(cmd)
+            if m and int(m.group(1)) == inst:
+                pids.append(int(pid))
+    return pids
+
+
+def stop_sitl(inst):
+    """Ends one SITL vehicle (not its launch: a swarm's other vehicles keep running). Returns the PIDs ended."""
+    pids = sitl_pids(inst)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)    # on Windows: TerminateProcess
+        except OSError:
+            pass
+    return pids
 
 
 def read_locations():
@@ -749,6 +799,7 @@ class MapView:
         c.bind('<Button-4>', lambda e: self.zoom_at(e.x, e.y, 1))
         c.bind('<Button-5>', lambda e: self.zoom_at(e.x, e.y, -1))
         c.bind('<Motion>', self.on_motion)
+        c.bind('<Button-3>', self.on_menu)
 
     # view
     def origin(self):
@@ -958,6 +1009,14 @@ class MapView:
                 self.app.select_vehicle(None)
         self.press = None
 
+    def on_menu(self, e):
+        """Right-click on a vehicle: select it (unless it already is) and offer the vehicle menu."""
+        hit = min(self.hits, key=lambda h: (h[1] - e.x) ** 2 + (h[2] - e.y) ** 2, default=None)
+        if hit and (hit[1] - e.x) ** 2 + (hit[2] - e.y) ** 2 <= (18 * self.s) ** 2:
+            if str(hit[0]) not in self.app.tree.selection():
+                self.app.select_vehicle(hit[0])
+            self.app.popup_menu(e)
+
     def on_motion(self, e):
         ox, oy = self.origin()
         lat, lon = from_world(ox + e.x, oy + e.y, self.zoom, self.T)
@@ -1124,12 +1183,16 @@ class App:
         self.tree.pack(side='left', fill='both', expand=True)
         sb.pack(side='right', fill='y')
         self.tree.bind('<<TreeviewSelect>>', self.on_select)
+        self.tree.bind('<Button-3>', self.on_tree_menu)
         row = ttk.Frame(vf)
         row.pack(fill='x', pady=(6, 0))
         ttk.Button(row, text='Select all', command=lambda: self.tree.selection_set(self.tree.get_children())
                    ).pack(side='left')
-        ttk.Label(row, text='Ctrl/Shift-click for several, or click vehicles on the map',
+        ttk.Label(row, text='Ctrl/Shift-click for several, or click vehicles on the map; right-click for more',
                   style='Dim.TLabel').pack(side='left', padx=10)
+        self.menu = tk.Menu(self.root, tearoff=0, background=PANEL, foreground=FG, activebackground=ACCENT,
+                            activeforeground='#ffffff', borderwidth=1)
+        self.menu.add_command(label='Stop vehicle', command=self.cmd_stop_vehicle)
 
         cf = ttk.LabelFrame(side, text=' Command selected vehicles ', padding=6)
         cf.pack(fill='x', pady=(8, 0))
@@ -1141,6 +1204,7 @@ class App:
         ttk.Button(r1, text='Set mode', command=self.cmd_mode).pack(side='left', padx=(6, 0))
         ttk.Button(r1, text='Arm', command=lambda: self.cmd_arm(True)).pack(side='left', padx=(16, 6))
         ttk.Button(r1, text='Disarm', command=lambda: self.cmd_arm(False)).pack(side='left')
+        ttk.Button(r1, text='Stop vehicle', style='Danger.TButton', command=self.cmd_stop_vehicle).pack(side='right')
         r2 = ttk.Frame(cf)
         r2.pack(fill='x', pady=(8, 0))
         ttk.Button(r2, text='Takeoff', command=self.cmd_takeoff).pack(side='left')
@@ -1217,7 +1281,7 @@ class App:
             busy = set(self.fleet.links)
         for L in self.launches:
             if L.running:
-                busy |= L.insts
+                busy |= L.insts - L.killed
         return busy
 
     def start(self):
@@ -1328,6 +1392,44 @@ class App:
     def cmd_arm(self, arm):
         for L in self.targets():
             L.command(MAV_CMD_COMPONENT_ARM_DISARM, 1 if arm else 0)
+
+    def cmd_stop_vehicle(self):
+        """Ends the selected vehicles' SITL processes, leaving the rest of their swarm running."""
+        insts = [L.inst for L in self.targets()]
+        if not insts:
+            return
+        for L in self.launches:
+            if L.running and L.insts & set(insts):
+                L.killed |= L.insts & set(insts)
+                L.stopped = L.insts <= L.killed    # all its vehicles gone: its exit is no error
+        threading.Thread(target=self._stop_vehicles, args=(insts,), daemon=True).start()
+
+    def _stop_vehicles(self, insts):
+        for inst in insts:
+            try:
+                ended = stop_sitl(inst)
+            except (OSError, subprocess.SubprocessError):
+                ended = []
+            if ended:
+                self.events.put(('note', inst, 'stopped', 'dim'))
+            else:
+                self.events.put(('note', inst, "not stopped: it wasn't started from this folder "
+                                               '(another program runs it?)', 'warn'))
+
+    def on_tree_menu(self, e):
+        iid = self.tree.identify_row(e.y)
+        if iid:
+            if iid not in self.tree.selection():
+                self.tree.selection_set(iid)
+            self.popup_menu(e)
+
+    def popup_menu(self, e):
+        n = len(self.tree.selection())
+        self.menu.entryconfigure(0, label='Stop vehicle' if n == 1 else 'Stop %d vehicles' % n)
+        try:
+            self.menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            self.menu.grab_release()
 
     def cmd_takeoff(self):
         try:
@@ -1513,6 +1615,11 @@ def main():
             pass
         try:   # its own taskbar button and icon, rather than Python's
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+        except Exception:
+            pass
+        try:   # dark right-click menus (Tk's are native Windows menus): uxtheme SetPreferredAppMode(ForceDark)
+            ctypes.windll.uxtheme[135](2)
+            ctypes.windll.uxtheme[136]()   # FlushMenuThemes
         except Exception:
             pass
     root = tk.Tk()

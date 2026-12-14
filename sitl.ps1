@@ -207,6 +207,7 @@ try {
     $argLine = (Get-SitlArgs $inst $loc ($inst + 1) | ForEach-Object { Format-Arg "$_" }) -join ' '
     $p = Start-Process -FilePath $exe -ArgumentList $argLine -WorkingDirectory $runDir -NoNewWindow -PassThru `
       -RedirectStandardOutput (Join-Path $runDir 'sitl.log') -RedirectStandardError (Join-Path $runDir 'sitl.err.log')
+    $null = $p.Handle   # hold a handle, or ExitCode reads empty once the process has exited
     $procs += [pscustomobject]@{ Instance = $inst; Process = $p; Reported = $false }
     Write-Host ('  {0,-4} {1,-6} {2,-16} {3}' -f $inst, ($inst + 1), "127.0.0.1:$(5760 + 10 * $inst)", $loc)
   }

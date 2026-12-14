@@ -73,6 +73,8 @@ with tkinter, and Pillow when it's there. It:
   with mode, armed state, altitude, speed, battery and GPS
 - sends mode changes, arm/disarm and a one-click takeoff to the selected vehicles (copter: GUIDED, arm, takeoff;
   plane: TAKEOFF mode and arm, climbing to the given altitude)
+- stops single vehicles (**Stop vehicle**, or right-click one in the list or on the map), leaving the rest of their
+  swarm flying; this works for any vehicle `sitl.ps1` / `sitl.sh` started from this folder, from the GUI or not
 - sets the wind for every vehicle (`SIM_WIND_DIR`, `SIM_WIND_SPD`, `SIM_WIND_TURB`): a steady wind, a random one,
   or one that varies like real wind, shifting direction, drifting in speed and gusting every half minute or so;
   vehicles started later get the same wind
