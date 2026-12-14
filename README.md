@@ -29,11 +29,13 @@ cd ardupilot-sitl
 # once per machine, if scripts are blocked:
 Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 
+.\sitl.ps1                          # no arguments: the GUI
 .\sitl.ps1 copter
 .\sitl.ps1 plane -Home "Apollo XI"
 .\sitl.ps1 copter -Instance 1 -Speedup 5 -Wipe
 .\sitl.ps1 copter -Log
 .\sitl.ps1 copter -Swarm 5
+.\sitl.ps1 plane -TcpPort 6000 -UdpOut 127.0.0.1:14551
 ```
 
 ## Linux (bash)
@@ -42,11 +44,13 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 git clone https://github.com/MohammadAdib/ardupilot-sitl
 cd ardupilot-sitl
 
+./sitl.sh                           # no arguments: the GUI
 ./sitl.sh copter
 ./sitl.sh plane --home "Apollo XI"
 ./sitl.sh copter --instance 1 --speedup 5 --wipe
 ./sitl.sh copter --log
 ./sitl.sh copter --swarm 5
+./sitl.sh plane --tcp-port 6000 --udp-out 127.0.0.1:14551
 ```
 
 ## GUI
@@ -67,7 +71,7 @@ tiles. The GUI itself is `sitl_gui.py` (`py sitl_gui.py` / `python3 sitl_gui.py`
 with tkinter, and Pillow when it's there. It:
 
 - starts copter/plane vehicles and swarms through `sitl.ps1` / `sitl.sh`, with the same options as the command
-  line; **Stop**, or closing the window, stops them
+  line, including the ports a GCS uses (**GCS TCP port**, **UDP out**); **Stop**, or closing the window, stops them
 - finds every SITL instance on the machine however it was started (instances 0-99, through SERIAL2 TCP `5763+10N`,
   so a GCS can still use 5760 and UDP 14550) and shows them on a map with heading, trail and home, plus a list
   with mode, armed state, altitude, speed, battery and GPS
@@ -91,6 +95,8 @@ Notes:
   Esri's JPEG tiles, so without Pillow Esri renders each tile as a PNG, which makes the first load of an area slower.
 - Each instance takes SITL RC input on UDP `5501+10N`. If another program already holds one of those ports (a ground
   station on 5601, say, which is instance 10's), that vehicle won't arm: "RC not found".
+- One GUI window per vehicle: SITL serves SERIAL2 to one client at a time, so with two GUIs open (say the installed
+  app and one run from a clone), each vehicle shows up in whichever connected to it first.
 
 ## Options
 
@@ -121,9 +127,9 @@ Notes:
 - MAVLink system ID = instance + 1, so a GCS shows them as separate vehicles
 - vehicle 0 at `-Home`, the rest lined up ahead of it along the home heading, `-Spacing` (10 m) apart,
   all facing the home heading (on a runway location like `Apollo XI`, planes line up on the runway)
-- all vehicles send MAVLink to UDP `127.0.0.1:14550`, so one GCS (QGroundControl, Mission Planner) sees the
-  whole swarm; vehicle N is also on TCP `5760+10N`
-- output goes to `<vehicle>/runN/sitl.log`; Ctrl+C stops every vehicle
+- all vehicles send MAVLink to UDP `127.0.0.1:14550` (or `-UdpOut`), so one GCS (QGroundControl, Mission Planner)
+  sees the whole swarm; vehicle N is also on TCP `5760+10N` (with `-TcpPort P`: P, P+10, P+20, ...)
+- output goes to `<vehicle>/runN/sitl.log`; Ctrl+C stops every vehicle (the GUI can also stop them one at a time)
 
 ```bash
 ./sitl.sh plane --swarm 3 --home "Apollo XI" --spacing 20
