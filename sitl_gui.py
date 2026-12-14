@@ -732,6 +732,7 @@ class MapView:
         self.cx, self.cy = to_world(*CMAC, self.zoom, self.T)
         self.snaps, self.selected, self.hits = [], set(), []
         self.autofit, self.fit_count = True, -1
+        self.had_vehicles = False
         self.press = None
         self.dirty = True
         c.bind('<Configure>', lambda e: self.redraw())
@@ -760,13 +761,16 @@ class MapView:
         """Called by the UI tick with fresh vehicle snapshots."""
         self.snaps, self.selected = snaps, selected
         pos = [(v.lat, v.lon) for v in snaps if v.lat is not None]
-        if self.follow.get():
-            pts = [to_world(v.lat, v.lon, self.zoom, self.T) for v in snaps
-                   if v.inst in selected and v.lat is not None]
-            if pts:
-                self.cx = sum(p[0] for p in pts) / len(pts)
-                self.cy = sum(p[1] for p in pts) / len(pts)
-                self.dirty = True
+        # The first vehicle on an empty map: go to it, however the map was moved meanwhile.
+        if pos and not self.had_vehicles:
+            self.autofit, self.fit_count = True, -1
+        self.had_vehicles = bool(pos)
+        follow = [to_world(v.lat, v.lon, self.zoom, self.T) for v in snaps
+                  if v.inst in selected and v.lat is not None] if self.follow.get() else []
+        if follow:
+            self.cx = sum(p[0] for p in follow) / len(follow)
+            self.cy = sum(p[1] for p in follow) / len(follow)
+            self.dirty = True
         # Until the user pans or zooms, keep every vehicle (and its home) in view.
         elif self.autofit and pos and (len(pos) != self.fit_count or not self.in_view(pos)):
             self.fit_count = len(pos)
