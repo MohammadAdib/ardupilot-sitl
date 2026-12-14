@@ -84,8 +84,9 @@ Notes:
 
 | Windows | Linux | Default | |
 |---|---|---|---|
+| `copter` / `plane` | `copter` / `plane` | plane | the vehicle, first; with no arguments at all, the GUI opens instead |
 | `-Model` | `--model` | `quad` / `plane` | any SITL model, e.g. `hexa`, `octa`, `quadplane` |
-| `-Home` | `--home` | CMAC | `lat,lon,alt,hdg` or a name from `autotest/locations.txt` |
+| `-Home` | `--home` | Apollo XI | `lat,lon,alt,hdg` or a name from `autotest/locations.txt` |
 | `-Speedup` | `--speedup` | 1 | |
 | `-Instance N` | `--instance N` | 0 | shifts all ports by 10*N; separate eeprom/logs in `<vehicle>/runN` |
 | `-Swarm N` | `--swarm N` | 1 | launch N vehicles at once (see [Swarms](#swarms)) |

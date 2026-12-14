@@ -45,7 +45,8 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 IS_WIN = sys.platform == 'win32'
 MAX_INSTANCES = 100            # instances 0..99 are watched (sitl -Swarm launches up to 100)
 SERIAL2_PORT = 5763            # SITL SERIAL2 TCP port of instance 0, +10 per instance
-CMAC = (-35.363261, 149.165230)  # default home of sitl.ps1 / sitl.sh
+DEFAULT_HOME = 'Apollo XI'                # default home of sitl.ps1 / sitl.sh, from autotest/locations.txt
+DEFAULT_CENTER = (34.174424, -118.480992)  # ... where the map opens
 USER_AGENT = 'ardupilot-sitl-gui/1.0'
 MODELS = {'copter': ('quad', 'hexa', 'octa'), 'plane': ('plane', 'quadplane')}
 
@@ -729,7 +730,7 @@ class MapView:
         self.small.configure(size=max(7, abs(self.small.cget('size')) - 1))
         self.tiles = TileCache(self.T)
         self.zoom = 16
-        self.cx, self.cy = to_world(*CMAC, self.zoom, self.T)
+        self.cx, self.cy = to_world(*DEFAULT_CENTER, self.zoom, self.T)
         self.snaps, self.selected, self.hits = [], set(), []
         self.autofit, self.fit_count = True, -1
         self.had_vehicles = False
@@ -1056,12 +1057,12 @@ class App:
             ttk.Label(top, text=label, style='Dim.TLabel').pack(side='left', padx=(pad, 4))
             widget.pack(side='left')
             return widget
-        self.v_vehicle = tk.StringVar(value='copter')
+        self.v_vehicle = tk.StringVar(value='plane')
         field('Vehicle', ttk.Combobox(top, textvariable=self.v_vehicle, values=('copter', 'plane'),
                                       state='readonly', width=7), 0).bind('<<ComboboxSelected>>', self.on_vehicle)
-        self.v_model = tk.StringVar(value='quad')
-        self.model_cb = field('Model', ttk.Combobox(top, textvariable=self.v_model, values=MODELS['copter'], width=10))
-        self.v_home = tk.StringVar(value='CMAC')
+        self.v_model = tk.StringVar(value=MODELS['plane'][0])
+        self.model_cb = field('Model', ttk.Combobox(top, textvariable=self.v_model, values=MODELS['plane'], width=10))
+        self.v_home = tk.StringVar(value=DEFAULT_HOME)
         field('Home', ttk.Combobox(top, textvariable=self.v_home, values=read_locations(), width=26))
         self.v_swarm = tk.StringVar(value='1')
         field('Swarm', ttk.Spinbox(top, from_=1, to=MAX_INSTANCES, textvariable=self.v_swarm, width=4))
@@ -1227,7 +1228,7 @@ class App:
                                  % (MAX_INSTANCES - 1), parent=self.root)
             return
         vehicle = self.v_vehicle.get()
-        cmd = launch_command(vehicle, self.v_model.get().strip(), self.v_home.get().strip() or 'CMAC', swarm,
+        cmd = launch_command(vehicle, self.v_model.get().strip(), self.v_home.get().strip() or DEFAULT_HOME, swarm,
                              spacing, speedup, inst, self.v_wipe.get(), self.v_log.get())
         try:
             proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

@@ -2,6 +2,7 @@
 # Launch ArduPilot SITL on Linux for copter or plane (counterpart of sitl.ps1).
 #
 #   ./sitl.sh                                      # no arguments: open the GUI (sitl_gui.py)
+#   ./sitl.sh --speedup 2                          # options without a vehicle: a plane
 #   ./sitl.sh copter
 #   ./sitl.sh plane --speedup 5
 #   ./sitl.sh copter --instance 1 --wipe
@@ -24,12 +25,12 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
   cat <<EOF
-Usage: $0 {copter|plane} [options] [-- extra SITL args]
+Usage: $0 [copter|plane] [options] [-- extra SITL args]
   (sitl.ps1-style -Home, -Speedup, -WaitForGcs ... also accepted)
-  With no arguments, opens the GUI (sitl_gui.py).
+  The vehicle defaults to plane. With no arguments at all, opens the GUI (sitl_gui.py).
 
   --model M         SITL physics model (default: quad for copter, plane for plane)
-  --home LOC        lat,lon,alt,hdg or a name from autotest/locations.txt (default: CMAC)
+  --home LOC        lat,lon,alt,hdg or a name from autotest/locations.txt (default: Apollo XI)
   --speedup N       simulation speedup (default: 1)
   --instance N      shifts all ports by 10*N; separate eeprom/logs in <vehicle>/runN (default: 0)
   --swarm N         launch N vehicles (instances N0..N0+N-1, sysid = instance+1), lined up
@@ -106,15 +107,19 @@ if [[ $# -eq 0 ]]; then
   open_gui
   exit 0
 fi
+vehicle=plane
 case "$1" in
-  copter) vehicle=copter; bin_name=arducopter; fw_dir=Copter; model=quad ;;
-  plane)  vehicle=plane;  bin_name=arduplane;  fw_dir=Plane;  model=plane ;;
+  copter|plane) vehicle="$1"; shift ;;
   -h|--help) usage; exit 0 ;;
+  -*) ;;                                  # options but no vehicle
   *) usage >&2; die "vehicle must be 'copter' or 'plane'" ;;
 esac
-shift
+case "$vehicle" in
+  copter) bin_name=arducopter; fw_dir=Copter; model=quad ;;
+  plane)  bin_name=arduplane;  fw_dir=Plane;  model=plane ;;
+esac
 
-location='-35.363261,149.165230,584,353'   # CMAC field (Canberra)
+location='Apollo XI'   # from autotest/locations.txt, facing along the runway
 speedup=1
 instance=0
 swarm=1

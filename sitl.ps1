@@ -5,6 +5,7 @@
 
 .EXAMPLE
   .\sitl.ps1                    # no arguments: open the GUI (sitl_gui.py)
+  .\sitl.ps1 -Speedup 2         # options without a vehicle: a plane
   .\sitl.ps1 copter
   .\sitl.ps1 plane -Speedup 5
   .\sitl.ps1 copter -Instance 1 -Wipe
@@ -15,7 +16,7 @@
   .\sitl.ps1 plane -Swarm 3 -Home "Apollo XI" -Spacing 20
 #>
 param(
-  # Leave out, with no other arguments, to open the GUI instead.
+  # copter or plane (the default). With no arguments at all, the GUI opens instead.
   [Parameter(Position = 0)]
   [ValidateSet('copter', 'plane')]
   [string]$Vehicle,
@@ -23,10 +24,10 @@ param(
   # SITL physics model; defaults to 'quad' for copter, 'plane' for plane.
   [string]$Model,
 
-  # lat,lon,alt(m AMSL),heading, or a name from autotest\locations.txt (e.g. Apollo XI).
-  # Default is ArduPilot's CMAC field (Canberra).
+  # lat,lon,alt(m AMSL),heading, or a name from autotest\locations.txt (e.g. CMAC).
+  # Default is the Apollo XI field, facing along its runway.
   [Alias('Home')]
-  [string]$Location = '-35.363261,149.165230,584,353',
+  [string]$Location = 'Apollo XI',
 
   [double]$Speedup = 1,
 
@@ -88,8 +89,9 @@ function Find-Python {
   }
 }
 
+if (-not $Vehicle -and $PSBoundParameters.Count) { $Vehicle = 'plane' }   # options but no vehicle
+
 if (-not $Vehicle) {
-  if ($PSBoundParameters.Count) { throw 'Name a vehicle (copter or plane), or run with no arguments to open the GUI.' }
   $py = Find-Python
   if (-not $py) {
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
