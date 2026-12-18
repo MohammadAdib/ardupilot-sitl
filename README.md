@@ -71,7 +71,11 @@ tiles. The GUI itself is `sitl_gui.py` (`py sitl_gui.py` / `python3 sitl_gui.py`
 with tkinter, and Pillow when it's there. It:
 
 - starts copter/plane vehicles and swarms through `sitl.ps1` / `sitl.sh`, with the same options as the command
-  line, including the ports a GCS uses (**GCS TCP port**, **UDP out**); **Stop**, or closing the window, stops them
+  line, including the ports a GCS uses (**GCS TCP port**, **UDP out**), after checking no other program holds a
+  port they need
+- **Stop all** ends every SITL process on the computer, whoever started it (an earlier session, the command line,
+  other programs), and waits until they are gone, so the next **Start** finds every instance and port free; closing
+  the window stops only the vehicles it started
 - finds every SITL instance on the machine however it was started (instances 0-99, through SERIAL2 TCP `5763+10N`,
   so a GCS can still use 5760 and UDP 14550) and shows them on a map with heading, trail and home, plus a list
   with mode, armed state, altitude, speed, battery and GPS

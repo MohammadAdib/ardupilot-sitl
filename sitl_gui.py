@@ -470,6 +470,16 @@ class Fleet:
         if link.vehicle.sysid is not None:
             self.events.put(('gone', link.inst))
 
+    def drop_all(self):
+        """Hangs up every link now (after their vehicles were stopped) rather than when each notices."""
+        with self.lock:
+            links = list(self.links.values())
+        for link in links:
+            try:
+                link.sock.shutdown(socket.SHUT_RDWR)   # wakes the link's blocked recv, which then closes it
+            except OSError:
+                pass
+
 # --------------------------------------------------------------------------------------------- launching
 
 
@@ -576,6 +586,111 @@ def stop_sitl(inst):
         except OSError:
             pass
     return pids
+
+
+# ArduPilot SITL binaries (on Windows with .exe and capitals, e.g. ArduCopter.exe).
+SITL_NAMES = ('arducopter', 'arducopter-heli', 'arduplane', 'ardurover', 'ardusub', 'antennatracker', 'blimp')
+SITL_MODEL_ARG = re.compile(r'(?:^|\s)(?:-M|--model)(?:[\s=]|$)')
+
+
+def all_sitl_processes():
+    """[(pid, path)] of every ArduPilot SITL process on this computer, whoever started it.
+
+    On Linux a process must also carry SITL's -M/--model argument: a Linux flight controller (a Navio,
+    say) runs the same binary names for real, and is never touched. On Windows these binaries are SITL.
+    """
+    found = []
+    if IS_WIN:
+        names = ' or '.join("Name='%s.exe'" % n for n in SITL_NAMES)
+        query = ("Get-CimInstance Win32_Process -Filter \"%s\" | "
+                 "ForEach-Object { '{0}|{1}' -f $_.ProcessId, $_.ExecutablePath }" % names)
+        out = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', query],
+                             capture_output=True, text=True, timeout=30,
+                             creationflags=subprocess.CREATE_NO_WINDOW).stdout
+        for line in out.splitlines():
+            pid, _, path = line.partition('|')
+            if pid.strip().isdigit():
+                found.append((int(pid), path.strip()))
+    else:
+        for pid in filter(str.isdigit, os.listdir('/proc')):
+            try:
+                with open('/proc/%s/cmdline' % pid, 'rb') as f:
+                    argv = [a.decode('utf-8', 'replace') for a in f.read().split(b'\0')]
+            except OSError:
+                continue
+            if os.path.basename(argv[0]).lower() in SITL_NAMES and SITL_MODEL_ARG.search(' '.join(argv)):
+                found.append((int(pid), argv[0]))
+    return found
+
+
+def pid_alive(pid):
+    if IS_WIN:
+        import ctypes
+        k = ctypes.WinDLL('kernel32', use_last_error=True)
+        h = k.OpenProcess(0x1000, False, pid)            # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ctypes.get_last_error() == 5           # access denied: it exists, it's just not ours
+        try:
+            code = ctypes.c_ulong()
+            return bool(k.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259   # STILL_ACTIVE
+        finally:
+            k.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def terminate(procs, timeout=5.0):
+    """Ends (pid, path) processes and waits until they are gone. Returns the ones still running."""
+    for pid, _ in procs:
+        try:
+            os.kill(pid, signal.SIGTERM)    # on Windows: TerminateProcess
+        except OSError:
+            pass
+    end = time.time() + timeout
+    left = [p for p in procs if pid_alive(p[0])]
+    while left and time.time() < end:
+        time.sleep(0.2)
+        left = [p for p in left if pid_alive(p[0])]
+    if left and not IS_WIN:
+        for pid, _ in left:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.5)
+        left = [p for p in left if pid_alive(p[0])]
+    return left
+
+
+def port_free(proto, port):
+    """Whether SITL could listen on this port now (nothing else holds it)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM if proto == 'TCP' else socket.SOCK_DGRAM)
+    try:
+        if not IS_WIN:   # as SITL does: a closed connection lingering in TIME_WAIT doesn't count
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(('', port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def taken_ports(insts, tcp_first=None):
+    """Ports the SITL instances insts would listen on that something already holds: [(proto, port, inst, use)]."""
+    taken = []
+    for k, inst in enumerate(insts):
+        for proto, port, use in (('TCP', tcp_first + 10 * k if tcp_first else 5760 + 10 * inst, 'GCS'),
+                                 ('TCP', SERIAL2_PORT + 10 * inst, 'this GUI'),
+                                 ('UDP', 5501 + 10 * inst, 'RC input')):
+            if not port_free(proto, port):
+                taken.append((proto, port, inst, use))
+    return taken
 
 
 def read_locations():
@@ -1094,6 +1209,8 @@ class App:
         self.events = queue.Queue()
         self.fleet = Fleet(self.events)
         self.launches = []
+        self.stopping_all = False
+        self.fresh = None     # Instance / TCP fields as they were before this round of launches
         self.selected = set()
         self.last = {}
         self.swatches = {}
@@ -1153,10 +1270,10 @@ class App:
         self.v_wipe, self.v_log = tk.BooleanVar(), tk.BooleanVar()
         ttk.Checkbutton(top, text='Wipe', variable=self.v_wipe).pack(side='left', padx=(14, 0))
         ttk.Checkbutton(top, text='Log', variable=self.v_log).pack(side='left', padx=(10, 0))
-        self.stop_btn = ttk.Button(top, text='Stop', style='Danger.TButton', command=self.stop_launches,
-                                   state='disabled')
+        self.stop_btn = ttk.Button(top, text='Stop all', style='Danger.TButton', command=self.stop_all)
         self.stop_btn.pack(side='right')
-        ttk.Button(top, text='Start', style='Accent.TButton', command=self.start).pack(side='right', padx=(0, 6))
+        self.start_btn = ttk.Button(top, text='Start', style='Accent.TButton', command=self.start)
+        self.start_btn.pack(side='right', padx=(0, 6))
 
         # Where a GCS reaches the vehicles started here (the GUI itself uses SERIAL2, 5763+10N).
         self.v_tcp = tk.StringVar(value='auto')
@@ -1300,6 +1417,9 @@ class App:
         return busy
 
     def start(self):
+        if self.stopping_all:
+            return
+        fields = (self.v_inst.get(), self.v_tcp.get())
         try:
             swarm, inst = int(self.v_swarm.get()), int(self.v_inst.get())
             spacing, speedup = float(self.v_spacing.get()), float(self.v_speedup.get())
@@ -1325,6 +1445,12 @@ class App:
         tcp, udp = self.port_settings(swarm)
         if tcp is None:
             return
+        taken = taken_ports(range(inst, inst + swarm), int(tcp) if tcp else None)
+        if taken and not messagebox.askyesno(
+                'ArduPilot SITL', 'Another program holds ports these vehicles need:\n\n%s\n\nThey may not start or '
+                'connect. Start anyway?' % '\n'.join('    %s %d  (instance %d, %s)' % t for t in taken),
+                parent=self.root):
+            return
         vehicle = self.v_vehicle.get()
         cmd = launch_command(vehicle, self.v_model.get().strip(), self.v_home.get().strip() or DEFAULT_HOME, swarm,
                              spacing, speedup, inst, self.v_wipe.get(), self.v_log.get(), tcp, udp)
@@ -1340,11 +1466,12 @@ class App:
         threading.Thread(target=self._pump, args=(L,), daemon=True).start()
         self.append(self.out, '[%s] %s' % (label, subprocess.list2cmdline(cmd)), 'dim')
         self.msg('started %s' % label, 'dim')
+        if self.fresh is None:        # Stop all puts the fields back to these, so Start repeats the same launch
+            self.fresh = fields
         self.v_inst.set(str(inst + swarm))
         if tcp:                       # next launch: the ports after these, not the same ones
             self.v_tcp.set(str(int(tcp) + 10 * swarm))
         self.map.autofit, self.map.fit_count = True, -1
-        self.stop_btn.configure(state='normal')
 
     def port_settings(self, swarm):
         """The GCS TCP port and UDP out to launch with ('' = launcher default), or (None, None) after an error."""
@@ -1376,6 +1503,58 @@ class App:
         for raw in iter(L.proc.stdout.readline, b''):
             self.events.put(('out', L, ansi.sub('', raw.decode('utf-8', 'replace')).rstrip()))
         self.events.put(('exit', L, L.proc.wait()))
+
+    def stop_all(self):
+        """Stop all: ends every SITL process on this computer, not only those started here, and waits until
+        they are gone, so the next Start finds every instance and port free."""
+        if self.stopping_all:
+            return
+        self.stopping_all = True
+        self.start_btn.configure(state='disabled')
+        self.stop_btn.configure(state='disabled')
+        self.msg('Stopping every SITL vehicle on this computer ...', 'dim')
+        for L in self.launches:
+            if L.running:
+                L.stopped = True
+        threading.Thread(target=self._stop_all, daemon=True).start()
+
+    def _stop_all(self):
+        found, left, error = [], [], None
+        try:
+            found = all_sitl_processes()
+            for L in list(self.launches):          # the launchers first, so none starts another vehicle meanwhile
+                kill_tree(L.proc)
+            left = terminate(found)
+            late = [p for p in all_sitl_processes() if p[0] not in {q[0] for q in found}]   # any that slipped in
+            found += late
+            left += terminate(late)
+        except (OSError, subprocess.SubprocessError) as e:
+            error = e
+        self.fleet.drop_all()
+        self.events.put(('stopped_all', found, left, error))
+
+    def stopped_all(self, found, left, error):
+        here = os.path.normcase(os.path.join(ROOT, ''))
+        ended = [p for p in found if p not in left]
+        others = sum(1 for _, path in ended if path and not os.path.normcase(path).startswith(here))
+        if error:
+            self.msg('Stop all could not list the running SITL processes: %s' % error, 'err')
+        elif ended:
+            self.msg('Stopped %d SITL process%s%s.' % (len(ended), '' if len(ended) == 1 else 'es',
+                                                       ' (%d started by other programs)' % others if others else ''))
+        else:
+            self.msg('No SITL was running.', 'dim')
+        if left:
+            self.msg("%d SITL process%s could not be stopped (PID %s): another user's, or one that needs admin "
+                     'rights to end.' % (len(left), '' if len(left) == 1 else 'es', ', '.join(str(p) for p, _ in left)),
+                     'err')
+        if self.fresh:
+            self.v_inst.set(self.fresh[0])
+            self.v_tcp.set(self.fresh[1])
+            self.fresh = None
+        self.stopping_all = False
+        self.start_btn.configure(state='normal')
+        self.stop_btn.configure(state='normal')
 
     def stop_launches(self, wait=False):
         running = [L for L in self.launches if L.running]
@@ -1603,8 +1782,7 @@ class App:
 
     def update_status(self, snaps):
         running = sum(L.running for L in self.launches)
-        self.stop_btn.configure(state='normal' if running else 'disabled')
-        tiles = ' (offline: no map tiles)' if self.map.tiles.online is False else ''
+        tiles =' (offline: no map tiles)' if self.map.tiles.online is False else ''
         self.status.configure(text='%d vehicle%s   \u00b7   %d launch%s running from here%s' % (
             len(snaps), '' if len(snaps) == 1 else 's', running, '' if running == 1 else 'es', tiles))
 
@@ -1649,6 +1827,8 @@ class App:
             elif kind == 'note':
                 inst, text, tag = ev[1:]
                 self.msg('#%d %s' % (inst, text), tag)
+            elif kind == 'stopped_all':
+                self.stopped_all(*ev[1:])
 
 
 def main():
