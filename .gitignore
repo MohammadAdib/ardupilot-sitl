@@ -16,3 +16,5 @@ plane/arduplane
 build/
 dist/
 *.spec
+# Python bytecode (sitl_gui.py imports sitl_video.py)
+__pycache__/

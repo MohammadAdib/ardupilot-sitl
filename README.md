@@ -55,7 +55,7 @@ cd ardupilot-sitl
 
 ## GUI
 
-![SITL GUI: two planes circling and three copters hovering at Apollo XI, in varying wind](docs/sitl-gui.png)
+![SITL GUI: two planes climbing out of Apollo XI in varying wind, the camera of one in the corner of the map](docs/sitl-gui.png)
 
 On Windows, the [installer](https://github.com/MohammadAdib/ardupilot-sitl/releases/latest/download/ArduPilot-SITL-Setup.exe)
 is the quickest way to get it. From a clone:
@@ -67,8 +67,9 @@ is the quickest way to get it. From a clone:
 
 Run with no arguments, the launchers first install what the GUI needs and is missing: Python 3 (Windows, with
 `winget`) or python3 and python3-tk (Linux, with apt, dnf, pacman or zypper), plus Pillow for faster satellite
-tiles. The GUI itself is `sitl_gui.py` (`py sitl_gui.py` / `python3 sitl_gui.py`); it uses only Python 3.8+
-with tkinter, and Pillow when it's there. It:
+tiles, and numpy, moderngl and PyAV for the [camera](#camera). The GUI itself is `sitl_gui.py` (`py sitl_gui.py` /
+`python3 sitl_gui.py`); it uses only Python 3.8+ with tkinter, and Pillow when it's there. Only its camera
+(`sitl_video.py`) needs the other packages: `pip install numpy moderngl av pillow`. It:
 
 - starts copter/plane vehicles and swarms through `sitl.ps1` / `sitl.sh`, with the same options as the command
   line, including the ports a GCS uses (**GCS TCP port**, **UDP out**), after checking no other program holds a
@@ -86,6 +87,8 @@ with tkinter, and Pillow when it's there. It:
 - sets the wind for every vehicle (`SIM_WIND_DIR`, `SIM_WIND_SPD`, `SIM_WIND_TURB`): a steady wind, a random one,
   or one that varies like real wind, shifting direction, drifting in speed and gusting every half minute or so;
   vehicles started later get the same wind
+- puts a **camera** in a vehicle's nose and serves what it sees as RTSP video for a GCS or any player: analog
+  480p with a noise slider, or digital 720p or 1080p (see [Camera](#camera))
 - shows each vehicle's messages (PreArm failures and so on) and the launcher output
 
 Notes:
@@ -97,10 +100,45 @@ Notes:
   instance's eeprom, so it is still there next launch unless changed (Calm) or wiped (`-Wipe`).
 - The map is Esri World Imagery (satellite) or OpenStreetMap (streets), cached in `.cache/tiles`. Tk can't decode
   Esri's JPEG tiles, so without Pillow Esri renders each tile as a PNG, which makes the first load of an area slower.
+  The camera keeps its tiles in the same cache. Closing the window trims it to 300 MB, oldest downloads first.
 - Each instance takes SITL RC input on UDP `5501+10N`. If another program already holds one of those ports (a ground
   station on 5601, say, which is instance 10's), that vehicle won't arm: "RC not found".
 - One GUI window per vehicle: SITL serves SERIAL2 to one client at a time, so with two GUIs open (say the installed
   app and one run from a clone), each vehicle shows up in whichever connected to it first.
+
+## Camera
+
+![What the camera streams: digital 1080p into the sun and over mountains, analog 480p at noise 0, 40 and 80](docs/sitl-camera.jpg)
+
+**Start camera** in the GUI puts a camera in a vehicle's nose and serves what it sees as video, at
+`rtsp://127.0.0.1:8554/video`: H.264, 30 pictures a second. Give that address to a GCS's video settings or to any
+player (`ffplay rtsp://127.0.0.1:8554/video`, VLC); several can watch at once, over UDP or TCP. From another
+device, put this computer's address in place of `127.0.0.1` (the first start may bring up the Windows Firewall
+question for that). The picture also shows in the corner of the map: click it for a larger one.
+
+- The camera is on the selected vehicle, or the first one if none is selected, and follows the selection. With no
+  vehicle running it shows the view from Home.
+- **Analog 480p**, **Digital 720p** or **Digital 1080p**, changed while it streams. Analog is a 4:3 composite-video
+  picture, soft and with bleeding colours, and the **Analog noise** slider (0-100) weakens its signal as you drag:
+  snow and sparkles first, then echoes, torn and rolling pictures and loss of colour, until at 100 little but
+  static is left.
+- The scene is Esri World Imagery over terrain heights (the open
+  [Terrarium](https://registry.opendata.aws/terrain-tiles/) elevation tiles), so hills and mountains stand up as
+  they do; with a sun, haze, and clouds that drift with the GUI's wind and shade the ground.
+- The camera is simulated as well: a wide-angle lens with its barrel distortion, colour fringes and dark corners,
+  glare and lens flare with the sun in or near the picture, auto-exposure, rolling shutter and sensor noise.
+
+Notes:
+
+- It needs graphics with OpenGL 3.3, and while it is on takes about 600 MB of memory and half a processor core
+  (720p; a little more at 1080p). Nothing of it is loaded until the first **Start camera**.
+- The camera's height is the vehicle's height above home on top of the map's height at home, and it is kept above
+  the ground it shows. SITL's own ground is level, at home's height, unless a GCS supplies it terrain data: a
+  vehicle flown at a hill skims up its slope in the video instead of hitting it.
+- Buildings and trees are flat: they are part of the picture on the ground. Close to the ground that picture is
+  coarse (about 0.3 m to a pixel), so the view from a parked vehicle shows little detail.
+- For a smooth picture the GUI asks the camera's vehicle for its attitude and position 40 times a second (on
+  SERIAL2, its own link).
 
 ## Options
 
@@ -160,7 +198,8 @@ Named locations are resolved by the scripts themselves: the binary only reads th
 - The source build lives in `.build/ardupilot`; if it is interrupted, rerun the same command to resume.
 - `sitl.sh` also accepts the `sitl.ps1` spellings (`-Home`, `-Speedup`, `-WaitForGcs`, ...).
 - Inside WSL, use `sitl.sh` (native Linux build); from Windows itself, use `sitl.ps1`.
-- Every push to `main` runs `.github/workflows/release.yml`: PyInstaller turns `sitl_gui.py` into an .exe, Inno Setup
+- Every push to `main` runs `.github/workflows/release.yml`: PyInstaller turns `sitl_gui.py`, `sitl_video.py` and
+  the libraries the camera needs into an .exe, Inno Setup
   (`installer/ardupilot-sitl.iss`) packs it with the SITL builds, and the one `latest` release gets the new installer
   (its tag moves to the new commit, so the download link never changes). The installed app keeps SITL's `runN`
   folders and the map cache in its own folder, `%LOCALAPPDATA%\Programs\ArduPilot SITL`; uninstalling removes them.

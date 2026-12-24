@@ -53,13 +53,14 @@ EOF
 die() { echo "error: $*" >&2; exit 1; }
 
 # No arguments: open the GUI (sitl_gui.py) in its own window and return, after installing
-# what it needs: Python 3.8+ with tkinter, and Pillow for faster satellite map tiles.
-# (sitl.ps1 does the same on Windows.)
+# what it needs: Python 3.8+ with tkinter, Pillow for faster satellite map tiles, and numpy,
+# moderngl and PyAV for its camera. (sitl.ps1 does the same on Windows.)
 has_python() { command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; }
 has_module() { has_python && python3 -c "import importlib.util as u, sys; sys.exit(u.find_spec('$1') is None)" 2>/dev/null; }
 
 # Installs packages, given as their apt names, with the system package manager.
 # (pip can't: Debian, Ubuntu and Raspberry Pi OS block it for the system Python.)
+apt_fresh=
 install_pkgs() {
   local sudo=() names=() p
   [[ $EUID -eq 0 ]] || sudo=(sudo)
@@ -68,7 +69,10 @@ install_pkgs() {
     elif command -v dnf >/dev/null; then
       case "$p" in python3-tk) names+=(python3-tkinter) ;; python3-pil) names+=(python3-pillow) ;; *) names+=("$p") ;; esac
     elif command -v pacman >/dev/null; then
-      case "$p" in python3) names+=(python) ;; python3-tk) names+=(tk) ;; python3-pil) names+=(python-pillow) ;; esac
+      case "$p" in
+        python3) names+=(python) ;; python3-tk) names+=(tk) ;; python3-pil) names+=(python-pillow) ;;
+        python3-*) names+=("python-${p#python3-}") ;;
+      esac
     elif command -v zypper >/dev/null; then
       case "$p" in python3-pil) names+=(python3-Pillow) ;; *) names+=("$p") ;; esac
     else
@@ -76,7 +80,9 @@ install_pkgs() {
     fi
   done
   if command -v apt-get >/dev/null; then
-    ${sudo[@]+"${sudo[@]}"} apt-get update -qq && ${sudo[@]+"${sudo[@]}"} apt-get install -y -qq "${names[@]}"
+    [[ -n $apt_fresh ]] || ${sudo[@]+"${sudo[@]}"} apt-get update -qq || return 1
+    apt_fresh=1
+    ${sudo[@]+"${sudo[@]}"} apt-get install -y -qq "${names[@]}"
   elif command -v dnf >/dev/null; then ${sudo[@]+"${sudo[@]}"} dnf install -y "${names[@]}"
   elif command -v pacman >/dev/null; then ${sudo[@]+"${sudo[@]}"} pacman -S --needed --noconfirm "${names[@]}"
   else ${sudo[@]+"${sudo[@]}"} zypper install -y "${names[@]}"
@@ -99,6 +105,16 @@ open_gui() {
     install_pkgs python3-pil ||
       printf '\033[33m  Pillow did not install; the GUI works without it, satellite tiles just load slower.\033[0m\n'
   fi
+  # The GUI's camera (sitl_video.py: video over RTSP) also needs numpy, moderngl and PyAV. One at a time, as a
+  # distribution may not package all three; pip is the second try, where the system lets it install.
+  local m
+  for m in numpy moderngl av; do
+    has_module "$m" && continue
+    printf "\033[36mInstalling %s for the GUI's camera (one-time) ...\033[0m\n" "$m"
+    install_pkgs "python3-$m" >/dev/null 2>&1 || python3 -m pip install --user --quiet "$m" >/dev/null 2>&1 || true
+    has_module "$m" ||
+      printf "\033[33m  %s did not install; the GUI works without it, only its camera won't start.\033[0m\n" "$m"
+  done
   python3 -c 'import tkinter; tkinter.Tk().destroy()' 2>/dev/null ||
     die "tkinter can't open a window on display ${DISPLAY:-$WAYLAND_DISPLAY}"
   nohup python3 "$root/sitl_gui.py" </dev/null >/dev/null 2>&1 &

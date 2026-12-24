@@ -67,8 +67,8 @@ $ErrorActionPreference = 'Stop'
 $inv = [cultureinfo]::InvariantCulture
 
 # No arguments: open the GUI (sitl_gui.py) in its own window and return, after installing
-# what it needs: Python 3.8+ with tkinter, and Pillow for faster satellite map tiles.
-# (sitl.sh does the same on Linux.)
+# what it needs: Python 3.8+ with tkinter, Pillow for faster satellite map tiles, and numpy,
+# moderngl and PyAV for its camera. (sitl.sh does the same on Linux.)
 function Invoke-Py($py, [string[]]$PyArgs) {
   # Exit code of a Python run; output shown only with -Verbose. Never throws on stderr.
   $ErrorActionPreference = 'Continue'
@@ -119,6 +119,14 @@ if (-not $Vehicle) {
     Write-Host 'Installing Pillow for faster satellite map tiles (one-time) ...' -ForegroundColor Cyan
     if (Invoke-Py $py '-m', 'pip', 'install', '--user', '--quiet', '--disable-pip-version-check', 'pillow') {
       Write-Host '  Pillow did not install; the GUI works without it, satellite tiles just load slower.' -ForegroundColor Yellow
+    }
+  }
+  # The GUI's camera (sitl_video.py: video over RTSP) also needs numpy, moderngl and PyAV.
+  $missing = @('numpy', 'moderngl', 'av' | Where-Object { -not (Test-PyModule $py $_) })
+  if ($missing) {
+    Write-Host "Installing $($missing -join ', ') for the GUI's camera (one-time) ..." -ForegroundColor Cyan
+    if (Invoke-Py $py (@('-m', 'pip', 'install', '--user', '--quiet', '--disable-pip-version-check') + $missing)) {
+      Write-Host "  They did not install; the GUI works without them, only its camera won't start." -ForegroundColor Yellow
     }
   }
   # pyw.exe / pythonw.exe run the GUI without a console window.

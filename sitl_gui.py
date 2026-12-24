@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ArduPilot SITL GUI: start copter/plane vehicles, watch every running SITL instance on a map,
-command them, and set the simulated wind (steady, random, or varying like real wind).
+command them, set the simulated wind (steady, random, or varying like real wind), and stream the
+view from a vehicle's nose as RTSP video.
 
     python3 sitl_gui.py          (Windows: py sitl_gui.py, or pyw sitl_gui.py without a console window)
 
@@ -13,6 +14,9 @@ instance's SERIAL2 TCP port (5763 + 10*N), which leaves TCP 5760 and UDP 14550 f
 The map uses the same layers as Titan-Skynet: Esri World Imagery (satellite) and OpenStreetMap
 (streets), cached in .cache/tiles. With Pillow installed (pip install pillow) satellite tiles load
 faster: Tk can't decode Esri's JPEG tiles, so without it Esri renders each tile as a PNG instead.
+
+The camera is sitl_video.py, loaded when it is first started. It alone needs more than the standard
+library: pip install numpy moderngl av pillow (the launchers do that when run without arguments).
 """
 
 import atexit
@@ -53,6 +57,10 @@ DEFAULT_HOME = 'Apollo XI'                # default home of sitl.ps1 / sitl.sh, 
 DEFAULT_CENTER = (34.174424, -118.480992)  # ... where the map opens
 USER_AGENT = 'ardupilot-sitl-gui/1.0'
 MODELS = {'copter': ('quad', 'hexa', 'octa'), 'plane': ('plane', 'quadplane')}
+CAMERA_MODES = ('Analog 480p', 'Digital 720p', 'Digital 1080p')    # the keys of sitl_video.MODES
+CAMERA_PORT = 8554             # RTSP port of the camera's stream
+CAMERA_HOST = ''               # the address it listens on: all of this computer's, so other devices can watch too
+CACHE_LIMIT = 300 << 20        # bytes of map tiles kept in .cache/tiles from one run to the next
 
 # Dark theme
 BG, PANEL, FIELD, BORDER, HOVER = '#1b1d21', '#212429', '#2a2e35', '#383d45', '#343943'
@@ -81,6 +89,7 @@ RX = {
                                'drop_rate errors_comm errors1 errors2 errors3 errors4 battery_remaining'),
     22: (220, '<fHH16sB', 'param_value param_count param_index param_id param_type'),
     24: (24, '<QiiiHHHHBB', 'time_usec lat lon alt eph epv vel cog fix_type satellites_visible'),
+    30: (39, '<Ifff', 'time_boot_ms roll pitch yaw'),
     33: (104, '<IiiiihhhH', 'time_boot_ms lat lon alt relative_alt vx vy vz hdg'),
     77: (143, '<HB', 'command result'),
     242: (104, '<iii', 'latitude longitude altitude'),
@@ -95,6 +104,9 @@ MAV_CMD_SET_MESSAGE_INTERVAL = 511
 CMD_NAMES = {22: 'Takeoff', 176: 'Set mode', 400: 'Arm/disarm', 511: 'Set message interval'}
 MAV_RESULTS = ('accepted', 'temporarily rejected', 'denied', 'unsupported', 'failed', 'in progress', 'cancelled')
 STREAMS = {33: 5, 1: 1, 24: 1, 242: 0.5}   # telemetry asked of each vehicle: msgid -> Hz
+# ... and of the one the camera is on, attitude (30) and position (33) for every picture. A vehicle refuses a rate
+# above 0.8 of its loop rate (a plane's is 50 Hz) and keeps the last it accepted, so the rates are asked for in turn.
+CAMERA_RATES = (20, 40)
 GCS_SYSID, GCS_COMPID = 255, 190
 
 COPTER_MODES = {
@@ -224,6 +236,7 @@ class Link(threading.Thread):
         self.seq = 0
         self.send_lock = threading.Lock()
         self.last_pos = self.last_request = 0.0
+        self.track = None      # sitl_video.Track while the camera is on this vehicle
 
     def run(self):
         self.sock.settimeout(1.0)
@@ -269,6 +282,8 @@ class Link(threading.Thread):
                 return
             v.lat, v.lon = f['lat'] / 1e7, f['lon'] / 1e7
             v.alt = f['relative_alt'] / 1000.0
+            if self.track is not None:
+                self.track.position(f['time_boot_ms'], v.lat, v.lon, f['alt'] / 1000.0, v.alt)
             v.gs = math.hypot(f['vx'], f['vy']) / 100.0
             if f['hdg'] != 65535:
                 v.hdg = f['hdg'] / 100.0
@@ -280,6 +295,9 @@ class Link(threading.Thread):
                     v.trail.clear()
                 if moved > 5e-6:        # ~0.5 m
                     v.trail.append((v.lat, v.lon))
+        elif msgid == 30:
+            if self.track is not None:
+                self.track.attitude(f['time_boot_ms'], f['roll'], f['pitch'], f['yaw'])
         elif msgid == 1:
             v.volt = None if f['voltage_battery'] == 65535 else f['voltage_battery'] / 1000.0
             v.batt = None if f['battery_remaining'] < 0 else f['battery_remaining']
@@ -325,7 +343,19 @@ class Link(threading.Thread):
     def request_streams(self):
         self.last_request = time.time()
         for msgid, hz in STREAMS.items():
-            self.command(MAV_CMD_SET_MESSAGE_INTERVAL, msgid, 1e6 / hz)
+            if msgid != 33 or self.track is None:
+                self.command(MAV_CMD_SET_MESSAGE_INTERVAL, msgid, 1e6 / hz)
+        if self.track is not None:
+            for hz in CAMERA_RATES:
+                for msgid in (30, 33):
+                    self.command(MAV_CMD_SET_MESSAGE_INTERVAL, msgid, 1e6 / hz)
+
+    def watch(self, track):
+        """Puts the camera on this vehicle (track: a sitl_video.Track), or takes it off (None)."""
+        was, self.track = self.track, track
+        if track is None and was is not None:
+            self.command(MAV_CMD_SET_MESSAGE_INTERVAL, 30, 0)     # attitude back to its own rate
+        self.request_streams()
 
     def set_mode(self, name):
         num = next((k for k, n in self.vehicle.modes.items() if n == name), None)
@@ -693,6 +723,18 @@ def taken_ports(insts, tcp_first=None):
     return taken
 
 
+def lan_address():
+    """This computer's address on the local network, or None."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(('192.0.2.1', 9))    # sends nothing: only asks which of our addresses a packet would leave from
+        return s.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
 def read_locations():
     names = []
     try:
@@ -704,6 +746,25 @@ def read_locations():
     except OSError:
         pass
     return sorted(names, key=str.lower)
+
+
+def location_of(home):
+    """(lat, lon, heading) of a Home as the launch bar takes it: a name from locations.txt, or lat,lon,alt,heading."""
+    def numbers(text):
+        try:
+            v = [float(x) for x in text.split(',')]
+            return (v[0], v[1], v[3] if len(v) > 3 else 0.0) if len(v) >= 2 else None
+        except ValueError:
+            return None
+    try:
+        with open(os.path.join(ROOT, 'autotest', 'locations.txt'), encoding='utf-8', errors='replace') as f:
+            for line in f:
+                name, eq, value = line.partition('=')
+                if eq and name.strip().lower() == home.strip().lower():
+                    return numbers(value)
+    except OSError:
+        pass
+    return numbers(home)
 
 # --------------------------------------------------------------------------------------------- map
 
@@ -865,6 +926,33 @@ class TileCache:
         return data
 
 
+def trim_tile_cache(limit=CACHE_LIMIT):
+    """Keeps .cache/tiles within its limit by deleting the tiles downloaded longest ago. Done when the window
+    closes: the camera fetches fine tiles all along a flight, so the cache would otherwise grow without end."""
+    files, folders = [], [os.path.join(ROOT, '.cache', 'tiles')]
+    while folders:
+        try:
+            with os.scandir(folders.pop()) as entries:
+                for e in entries:
+                    if e.is_dir(follow_symlinks=False):
+                        folders.append(e.path)
+                    else:
+                        st = e.stat(follow_symlinks=False)
+                        files.append((st.st_mtime, st.st_size, e.path))
+        except OSError:
+            pass
+    total = sum(f[1] for f in files)
+    for _, size, path in sorted(files):
+        if total <= limit:
+            break
+        try:
+            os.remove(path)
+            total -= size
+        except OSError:
+            pass
+    return total
+
+
 def fmt(value, digits=1):
     """Number without a '-0.0' for tiny negatives."""
     return '%.*f' % (digits, 0.0 if abs(value) < 0.5 * 10 ** -digits else value)
@@ -906,6 +994,7 @@ class MapView:
         self.had_vehicles = False
         self.press = None
         self.dirty = True
+        self.cam_image, self.cam_box, self.cam_big = None, None, False
         c.bind('<Configure>', lambda e: self.redraw())
         c.bind('<ButtonPress-1>', self.on_press)
         c.bind('<B1-Motion>', self.on_drag)
@@ -1056,6 +1145,7 @@ class MapView:
             b = c.create_rectangle(x0 - 4, y0 - 1, x1 + 4, y1 + 1, fill=BG, outline=v.color, tags='veh')
             c.tag_lower(b, t)
         self.draw_overlay()
+        c.tag_raise('cam')
 
     def draw_overlay(self):
         c, s = self.canvas, self.s
@@ -1099,8 +1189,30 @@ class MapView:
         x0, y0, x1, y1 = c.bbox(t)
         c.tag_lower(c.create_rectangle(x0 - 5, y0 - 2, x1 + 5, y1 + 2, fill=BG, outline='', tags='veh'), t)
 
+    def camera_width(self):
+        """Pixels across the camera's picture in the map's corner (a click on it makes it large or small)."""
+        return int(min((640 if self.cam_big else 320) * self.s, self.canvas.winfo_width() - 24 * self.s))
+
+    def draw_camera(self, image, text=''):
+        """The camera's picture in the top-left corner, with a line of text under it. None takes it away."""
+        c, s = self.canvas, self.s
+        c.delete('cam')
+        self.cam_image, self.cam_box = image, None
+        if image is None:
+            return
+        x, y, w, h = 10 * s, 10 * s, image.width(), image.height()
+        self.cam_box = (x, y, x + w, y + h + 18 * s)
+        c.create_rectangle(x - 1, y - 1, x + w, y + h + 18 * s, fill=BG, outline=BORDER, tags='cam')
+        c.create_image(x, y, image=image, anchor='nw', tags='cam')
+        c.create_text(x + 6 * s, y + h + 9 * s, text=text, anchor='w', font=self.small, fill=DIM, tags='cam')
+
     # mouse
     def on_press(self, e):
+        b = self.cam_box
+        if b and b[0] <= e.x <= b[2] and b[1] <= e.y <= b[3]:
+            self.cam_big = not self.cam_big
+            self.press = None
+            return
         self.press = [e.x, e.y, self.cx, self.cy, False]
 
     def on_drag(self, e):
@@ -1180,6 +1292,10 @@ def apply_dark_theme(root, scale):
     style.configure('TScrollbar', background=FIELD, troughcolor=PANEL, bordercolor=PANEL, arrowcolor=DIM,
                     arrowsize=int(12 * scale))
     style.map('TScrollbar', background=[('active', HOVER)])
+    style.configure('TScale', background=ACCENT, troughcolor=FIELD, bordercolor=BORDER, lightcolor=ACCENT,
+                    darkcolor=ACCENT, sliderlength=int(16 * scale))
+    style.map('TScale', background=[('disabled', BORDER), ('active', ACCENT_HI)],
+              lightcolor=[('disabled', BORDER)], darkcolor=[('disabled', BORDER)])
     style.configure('Sash', sashthickness=int(6 * scale), background=BG)
     root.configure(background=BG)
 
@@ -1216,6 +1332,9 @@ class App:
         self.swatches = {}
         self.wind = Wind()
         self.wind_t = time.time()
+        self.feed = None          # sitl_video.Feed while the camera is on
+        self.cam_inst = None      # the vehicle it is on
+        self.cam_photo = None
         atexit.register(self.stop_launches, True)
 
         root.title('ArduPilot SITL')
@@ -1302,7 +1421,7 @@ class App:
         cols = ('sys', 'type', 'mode', 'armed', 'alt', 'gs', 'batt', 'gps')
         tf = ttk.Frame(vf)
         tf.pack(fill='x')
-        self.tree = ttk.Treeview(tf, columns=cols, selectmode='extended', height=8)
+        self.tree = ttk.Treeview(tf, columns=cols, selectmode='extended', height=6)
         for col, text, width, anchor in (('#0', 'Inst', 58, 'w'), ('sys', 'Sysid', 50, 'center'),
                                          ('type', 'Type', 52, 'w'), ('mode', 'Mode', 96, 'w'),
                                          ('armed', 'Armed', 60, 'w'), ('alt', 'Alt m', 54, 'e'),
@@ -1368,6 +1487,36 @@ class App:
         ttk.Button(w2, text='Apply', command=self.apply_wind).pack(side='right')
         ttk.Label(wf, text='From = where the wind blows from.  SITL builds wind up to full speed at 60 m.',
                   style='Dim.TLabel').pack(anchor='w', pady=(6, 0))
+
+        vd = ttk.LabelFrame(side, text=' Camera (video over RTSP) ', padding=6)
+        vd.pack(fill='x', pady=(8, 0))
+        c1 = ttk.Frame(vd)
+        c1.pack(fill='x')
+        self.cam_btn = ttk.Button(c1, text='Start camera', command=self.toggle_camera)
+        self.cam_btn.pack(side='left')
+        self.v_cam_mode = tk.StringVar(value=CAMERA_MODES[1])
+        cb = ttk.Combobox(c1, textvariable=self.v_cam_mode, values=CAMERA_MODES, state='readonly', width=13)
+        cb.pack(side='left', padx=(8, 0))
+        cb.bind('<<ComboboxSelected>>', self.on_camera_mode)
+        ttk.Label(c1, text='Analog noise', style='Dim.TLabel').pack(side='left', padx=(14, 6))
+        self.v_noise = tk.DoubleVar(value=0.0)
+        self.noise_scale = ttk.Scale(c1, from_=0, to=100, variable=self.v_noise, command=self.on_noise)
+        self.noise_scale.pack(side='left', fill='x', expand=True)
+        self.noise_scale.state(['disabled'])
+        self.noise_label = ttk.Label(c1, text='0', width=4, anchor='e', style='Dim.TLabel')
+        self.noise_label.pack(side='left')
+        c2 = ttk.Frame(vd)
+        c2.pack(fill='x', pady=(8, 0))
+        ttk.Label(c2, text='Port', style='Dim.TLabel').pack(side='left', padx=(0, 4))
+        self.v_cam_port = tk.StringVar(value=str(CAMERA_PORT))
+        self.cam_port = ttk.Entry(c2, textvariable=self.v_cam_port, width=6)
+        self.cam_port.pack(side='left')
+        self.v_cam_url = tk.StringVar(value='rtsp://127.0.0.1:%d/video' % CAMERA_PORT)
+        ttk.Button(c2, text='Copy', command=self.copy_camera_url).pack(side='right')
+        ttk.Entry(c2, textvariable=self.v_cam_url, state='readonly').pack(side='left', fill='x', expand=True, padx=8)
+        self.cam_status = ttk.Label(vd, style='Dim.TLabel', text='The view from the nose of the selected vehicle '
+                                                                 '(or the first one), for a GCS or video player.')
+        self.cam_status.pack(anchor='w', pady=(6, 0))
 
         self.notebook = ttk.Notebook(side)
         self.notebook.pack(fill='both', expand=True, pady=(10, 0))
@@ -1567,7 +1716,10 @@ class App:
 
     def on_close(self):
         self.fleet.stopping = True
+        if self.feed is not None:
+            self.feed.stop()
         self.stop_launches(wait=True)
+        trim_tile_cache()
         self.root.destroy()
 
     # vehicles
@@ -1720,6 +1872,134 @@ class App:
             w.turbulence = value
             self.v_wturb.set('%g' % round(value, 1))
 
+    # camera
+    def toggle_camera(self):
+        if self.feed is not None:
+            self.stop_camera()
+            return
+        port = self.v_cam_port.get().strip()
+        if not port.isdigit() or not 1024 <= int(port) <= 65535:
+            self.msg('Camera: the port must be a number from 1024 to 65535.', 'warn')
+            return
+        try:
+            import sitl_video
+        except ImportError as e:
+            self.msg('Camera: a Python package is missing (%s). Install them with:   %s -m pip install numpy moderngl '
+                     'av pillow   or run %s without arguments, which does it for you.'
+                     % (e, 'py' if IS_WIN else 'python3', 'sitl.ps1' if IS_WIN else 'sitl.sh'), 'err')
+            return
+        feed = sitl_video.Feed(os.path.join(ROOT, '.cache', 'tiles'), int(port), CAMERA_HOST)
+        feed.mode, feed.noise, feed.want_preview = self.v_cam_mode.get(), self.v_noise.get(), True
+        feed.rest = location_of(self.v_home.get()) or DEFAULT_CENTER + (0.0,)
+        feed.start()
+        feed.ready.wait(5)
+        if feed.error:
+            self.msg('Camera: could not start on port %s: %s' % (port, feed.error), 'err')
+            return
+        self.feed = feed
+        self.cam_btn.configure(text='Stop camera')
+        self.cam_port.state(['disabled'])
+        self.v_cam_url.set('rtsp://127.0.0.1:%s/video' % port)
+        lan = lan_address()
+        self.msg('Camera on: rtsp://127.0.0.1:%s/video%s' % (
+            port, '   (from other devices: rtsp://%s:%s/video)' % (lan, port) if lan else ''), 'dim')
+        self.camera_tick()
+
+    def stop_camera(self):
+        feed, self.feed = self.feed, None
+        if feed is None:
+            return
+        feed.stop()
+        feed.join(3)           # until its port is free again, for the next start
+        self.camera_on(None)
+        self.map.draw_camera(None)
+        self.cam_photo = None
+        self.cam_btn.configure(text='Start camera')
+        self.cam_port.state(['!disabled'])
+        self.cam_status.configure(text='Camera off.')
+
+    def camera_on(self, inst):
+        """Moves the camera to a vehicle (None: to none), which then sends its attitude and position fast."""
+        with self.fleet.lock:
+            old, new = self.fleet.links.get(self.cam_inst), self.fleet.links.get(inst)
+        if old is not None and old is not new:
+            old.watch(None)
+        self.cam_inst = inst if new is not None else None
+        track = None
+        if new is not None and self.feed is not None:
+            import sitl_video
+            track = sitl_video.Track()
+            new.watch(track)
+        if self.feed is not None:
+            self.feed.track = track
+
+    def update_camera(self, snaps):
+        """Every UI tick: which vehicle the camera is on (the first selected one, else the one it was on, else the
+        first), what the stream is doing, and the wind for its clouds."""
+        feed = self.feed
+        if feed is None:
+            return
+        live = {v.inst: v for v in snaps if v.lat is not None}
+        chosen = sorted(self.selected & set(live))
+        inst = chosen[0] if chosen else self.cam_inst if self.cam_inst in live else min(live, default=None)
+        with self.fleet.lock:
+            link = self.fleet.links.get(inst)
+        if inst != self.cam_inst or (link is not None and link.track is not feed.track):
+            self.camera_on(inst)
+        if feed.track is not None and inst in live:
+            feed.track.home, feed.track.armed = live[inst].home, live[inst].armed
+        w = self.wind
+        a = math.radians(w.now_dir + 180 if w.known else 70)      # clouds: faster than the wind near the ground
+        speed = 2.5 + 1.6 * (w.now_speed if w.known else 0.0)
+        feed.wind = (math.sin(a) * speed, math.cos(a) * speed)
+        feed.rest = location_of(self.v_home.get()) or feed.rest
+        st = feed.status
+        if st.get('state') != 'running':
+            text = 'Starting the camera ...'
+        else:
+            n = st['watching']
+            text = '%.0f pictures/s   \u00b7   %s   \u00b7   %s' % (
+                st['fps'], 'nobody watching' if n == 0 else '%d watching' % n,
+                'on #%d' % self.cam_inst if self.cam_inst is not None else 'no vehicle: the view from Home')
+            if st['online'] is False:
+                text += '   \u00b7   offline: no new map'
+            elif st['loading'] > 60:       # a new place; the few tiles fetched ahead in flight are not worth a word
+                text += '   \u00b7   loading the map'
+        self.cam_status.configure(text=text)
+
+    def camera_tick(self):
+        """Ten times a second while the camera is on: its picture in the corner of the map."""
+        feed = self.feed
+        if feed is None:
+            return
+        if not feed.is_alive():
+            self.msg('Camera stopped: %s' % (feed.error or 'it ended unexpectedly'), 'err')
+            self.stop_camera()
+            return
+        feed.preview_width = self.map.camera_width()
+        p, feed.preview = feed.preview, None
+        if p is not None:
+            w, h, rgb = p
+            self.cam_photo = tk.PhotoImage(data=b'P6 %d %d 255\n' % (w, h) + rgb, format='ppm')
+            self.map.draw_camera(self.cam_photo, '%s   %s' % (
+                'Camera on #%d' % self.cam_inst if self.cam_inst is not None else 'Camera at Home', feed.mode))
+        self.root.after(100, self.camera_tick)
+
+    def on_camera_mode(self, _e=None):
+        mode = self.v_cam_mode.get()
+        self.noise_scale.state(['!disabled'] if mode.startswith('Analog') else ['disabled'])
+        if self.feed is not None:
+            self.feed.mode = mode
+
+    def on_noise(self, value):
+        self.noise_label.configure(text='%d' % round(float(value)))
+        if self.feed is not None:
+            self.feed.noise = float(value)
+
+    def copy_camera_url(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.v_cam_url.get())
+
     # UI loop
     def tick(self):
         try:
@@ -1737,6 +2017,7 @@ class App:
             self.update_tree(snaps)
             self.map.update(snaps, self.selected)
             self.update_status(snaps)
+            self.update_camera(snaps)
         finally:
             self.root.after(200, self.tick)
 

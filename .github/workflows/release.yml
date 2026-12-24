@@ -29,8 +29,10 @@ jobs:
 
       - name: Build the GUI exe (PyInstaller)
         run: |
-          python -m pip install --disable-pip-version-check --quiet pyinstaller pillow
-          python -m PyInstaller --noconfirm --clean --windowed --name "ArduPilot SITL" --icon assets/icon.ico sitl_gui.py
+          # pillow: satellite map tiles; numpy, moderngl, av: the camera (sitl_video.py), whose OpenGL
+          # backend (glcontext) is loaded by name, so PyInstaller has to be told to take it along.
+          python -m pip install --disable-pip-version-check --quiet pyinstaller pillow numpy moderngl av
+          python -m PyInstaller --noconfirm --clean --windowed --name "ArduPilot SITL" --icon assets/icon.ico --collect-submodules glcontext sitl_gui.py
 
       - name: Build the installer (Inno Setup)
         run: |
