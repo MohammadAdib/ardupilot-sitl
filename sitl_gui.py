@@ -58,6 +58,7 @@ DEFAULT_CENTER = (34.174424, -118.480992)  # ... where the map opens
 USER_AGENT = 'ardupilot-sitl-gui/1.0'
 MODELS = {'copter': ('quad', 'hexa', 'octa'), 'plane': ('plane', 'quadplane')}
 CAMERA_MODES = ('Analog 480p', 'Digital 720p', 'Digital 1080p')    # the keys of sitl_video.MODES
+CAMERA_FPS = tuple(range(15, 61, 5))                               # sitl_video.RATES; 30 unless chosen otherwise
 CAMERA_PORT = 8554             # RTSP port of the camera's stream
 CAMERA_HOST = ''               # the address it listens on: all of this computer's, so other devices can watch too
 CACHE_LIMIT = 300 << 20        # bytes of map tiles kept in .cache/tiles from one run to the next
@@ -1498,6 +1499,11 @@ class App:
         cb = ttk.Combobox(c1, textvariable=self.v_cam_mode, values=CAMERA_MODES, state='readonly', width=13)
         cb.pack(side='left', padx=(8, 0))
         cb.bind('<<ComboboxSelected>>', self.on_camera_mode)
+        ttk.Label(c1, text='FPS', style='Dim.TLabel').pack(side='left', padx=(12, 4))
+        self.v_cam_fps = tk.StringVar(value='30')
+        cb = ttk.Combobox(c1, textvariable=self.v_cam_fps, values=CAMERA_FPS, state='readonly', width=3)
+        cb.pack(side='left')
+        cb.bind('<<ComboboxSelected>>', self.on_camera_fps)
         ttk.Label(c1, text='Analog noise', style='Dim.TLabel').pack(side='left', padx=(14, 6))
         self.v_noise = tk.DoubleVar(value=0.0)
         self.noise_scale = ttk.Scale(c1, from_=0, to=100, variable=self.v_noise, command=self.on_noise)
@@ -1889,7 +1895,8 @@ class App:
                      % (e, 'py' if IS_WIN else 'python3', 'sitl.ps1' if IS_WIN else 'sitl.sh'), 'err')
             return
         feed = sitl_video.Feed(os.path.join(ROOT, '.cache', 'tiles'), int(port), CAMERA_HOST)
-        feed.mode, feed.noise, feed.want_preview = self.v_cam_mode.get(), self.v_noise.get(), True
+        feed.mode, feed.fps = self.v_cam_mode.get(), int(self.v_cam_fps.get())
+        feed.noise, feed.want_preview = self.v_noise.get(), True
         feed.rest = location_of(self.v_home.get()) or DEFAULT_CENTER + (0.0,)
         feed.start()
         feed.ready.wait(5)
@@ -1958,7 +1965,7 @@ class App:
             text = 'Starting the camera ...'
         else:
             n = st['watching']
-            text = '%.0f pictures/s   \u00b7   %s   \u00b7   %s' % (
+            text = '%.0f FPS   \u00b7   %s   \u00b7   %s' % (
                 st['fps'], 'nobody watching' if n == 0 else '%d watching' % n,
                 'on #%d' % self.cam_inst if self.cam_inst is not None else 'no vehicle: the view from Home')
             if st['online'] is False:
@@ -1990,6 +1997,10 @@ class App:
         self.noise_scale.state(['!disabled'] if mode.startswith('Analog') else ['disabled'])
         if self.feed is not None:
             self.feed.mode = mode
+
+    def on_camera_fps(self, _e=None):
+        if self.feed is not None:
+            self.feed.fps = int(self.v_cam_fps.get())
 
     def on_noise(self, value):
         self.noise_label.configure(text='%d' % round(float(value)))

@@ -852,9 +852,11 @@ void main() {
 
 # --------------------------------------------------------------------------------------------- renderer
 
-FPS = 30
+FPS = 30                             # pictures a second, unless another of RATES is chosen
+RATES = tuple(range(15, 61, 5))
 # size; the lens: vertical field of view at its centre (degrees), barrel distortion, colour fringing; the sensor:
-# saturation, noise, how much a bright light smears down its column, corner darkening, read-out time; the encoder.
+# saturation, noise, how much a bright light smears down its column, corner darkening, read-out time; the encoder's
+# bit rate at 30 pictures a second.
 MODES = collections.OrderedDict((
     ('Analog 480p', dict(size=(640, 480), analog=True, vfov=76.0, k1=0.20, k2=0.04, fringe=0.0045, saturation=0.86,
                          grain=0.030, smear=0.035, vignette=0.36, readout=0.010, bitrate=5000000)),
@@ -1149,22 +1151,24 @@ class Renderer:
 class Encoder:
     """H.264 (libx264, tuned for no delay): a picture in, its NAL units out."""
 
-    def __init__(self, mode):
+    def __init__(self, mode, fps=FPS):
         m = MODES[mode]
         w, h = m['size']
-        kbps = m['bitrate'] // 1000
+        # More pictures a second differ less from one to the next: the bit rate grows with the root of the rate.
+        self.mode, self.fps, self.bitrate = mode, fps, int(m['bitrate'] * (fps / 30.0) ** 0.5)
+        kbps = self.bitrate // 1000
         colour = 'bt709' if h >= 720 else 'smpte170m'
         cc = self.cc = av.CodecContext.create('libx264', 'w')
         cc.width, cc.height, cc.pix_fmt = w, h, 'yuv420p'
-        cc.time_base, cc.framerate = fractions.Fraction(1, FPS), fractions.Fraction(FPS, 1)
-        cc.bit_rate = m['bitrate']
+        cc.time_base, cc.framerate = fractions.Fraction(1, fps), fractions.Fraction(fps, 1)
+        cc.bit_rate = self.bitrate
         # A key frame every second, so a player that joins or loses packets has a picture again at once. 'superfast'
         # looks the same as the slower presets at these bit rates and takes a third less processor time.
         cc.options = {'preset': 'superfast', 'tune': 'zerolatency', 'profile': 'main',
                       'forced-idr': '1',
                       'x264-params': 'keyint=%d:min-keyint=%d:scenecut=0:vbv-maxrate=%d:vbv-bufsize=%d:'
                                      'colorprim=%s:transfer=%s:colormatrix=%s'
-                                     % (FPS, FPS, kbps, kbps // 2, colour, colour, colour)}
+                                     % (fps, fps, kbps, kbps // 2, colour, colour, colour)}
         cc.open()
         self.count = 0
         self.sps = self.pps = None
@@ -1208,7 +1212,7 @@ class Client:
         self.channels = (0, 1)
         self.playing = self.started = False
         self.seen = time.time()
-        self.out = queue.Queue(maxsize=3 * FPS)
+        self.out = queue.Queue(maxsize=180)        # pictures waiting to go out: 3 seconds at the highest rate
         self.write_lock = threading.Lock()
         self.closed = False
 
@@ -1244,7 +1248,7 @@ class RtspServer:
         self.lock = threading.Lock()
         self.clients = []
         self.sps = self.pps = None
-        self.bitrate = 0
+        self.bitrate, self.fps = 0, FPS
         self.want_key = False
         self.closed = False
         threading.Thread(target=self._accept, daemon=True).start()
@@ -1278,8 +1282,8 @@ class RtspServer:
         with self.lock:
             return sum(1 for c in self.clients if c.playing)
 
-    def set_stream(self, sps, pps, bitrate):
-        self.sps, self.pps, self.bitrate = sps, pps, bitrate
+    def set_stream(self, sps, pps, bitrate, fps):
+        self.sps, self.pps, self.bitrate, self.fps = sps, pps, bitrate, fps
 
     # sending
     def send(self, nals, key, when):
@@ -1452,7 +1456,7 @@ class RtspServer:
                 'm=video 0 RTP/AVP 96', 'b=AS:%d' % (self.bitrate // 1000), 'a=rtpmap:96 H264/90000',
                 'a=fmtp:96 packetization-mode=1;profile-level-id=%s;sprop-parameter-sets=%s,%s'
                 % (sps[1:4].hex(), base64.b64encode(sps).decode(), base64.b64encode(pps).decode()),
-                'a=framerate:%d' % FPS, 'a=control:trackID=0', ''))
+                'a=framerate:%d' % self.fps, 'a=control:trackID=0', ''))
             reply(200, 'OK', ['Content-Base: %s/' % base, 'Content-Type: application/sdp'], sdp)
         elif method == 'SETUP':
             chosen = None
@@ -1562,13 +1566,14 @@ class Track:
 
 
 class Feed(threading.Thread):
-    """Renders, encodes and serves the camera's stream. Set mode, noise, track, wind and rest from outside;
-    read status and preview."""
+    """Renders, encodes and serves the camera's stream. Set mode, fps, noise, track, wind and rest from outside,
+    at any time; read status and preview."""
 
     def __init__(self, cache_dir, port=8554, host=''):
         super().__init__(daemon=True)
         self.cache_dir, self.port, self.host = cache_dir, port, host
         self.mode = 'Digital 720p'
+        self.fps = FPS                # pictures a second: one of RATES
         self.noise = 0.0              # the analog signal: 0 clean .. 100 lost
         self.track = None             # the vehicle the camera is on
         self.wind = (3.0, 1.0)        # metres a second east and north: moves the clouds
@@ -1614,13 +1619,14 @@ class Feed(threading.Thread):
         encoder = None
         last = start = time.monotonic()
         due = time.perf_counter()
-        frames, rate_t, fps, burst = 0, start, 0.0, 0.0
+        frames, rate_t, made, burst = 0, start, 0.0, 0.0
         shown = 0.0
         while self.running:
             now = time.monotonic()
-            if self.mode != renderer.mode or encoder is None:
-                renderer.set_mode(self.mode)
-                encoder = Encoder(self.mode)
+            mode, fps = self.mode, self.fps
+            if encoder is None or (mode, fps) != (encoder.mode, encoder.fps):
+                renderer.set_mode(mode)
+                encoder = Encoder(mode, fps)
                 server.want_key = True
             view = self._view(now)
             m = MODES[renderer.mode]
@@ -1634,7 +1640,7 @@ class Feed(threading.Thread):
             key, server.want_key = server.want_key, False
             nals, is_key = encoder.encode(yuv, key)
             if encoder.sps and encoder.pps:
-                server.set_stream(encoder.sps, encoder.pps, m['bitrate'])
+                server.set_stream(encoder.sps, encoder.pps, encoder.bitrate, fps)
             watching = server.watching()
             if watching:
                 server.send(nals, is_key, now)
@@ -1643,12 +1649,12 @@ class Feed(threading.Thread):
                 self.preview = renderer.small(self.preview_width)
             frames += 1
             if now - rate_t >= 1.0:
-                fps, frames, rate_t = frames / (now - rate_t), 0, now
-            self.status = {'state': 'running', 'fps': fps, 'watching': watching, 'loading': renderer.loading(),
+                made, frames, rate_t = frames / (now - rate_t), 0, now
+            self.status = {'state': 'running', 'fps': made, 'watching': watching, 'loading': renderer.loading(),
                            'online': self.store.online}
             # Full rate while someone watches; a few pictures a second otherwise, which keeps the map loaded
             # and the stream ready to start at once.
-            rate = FPS if watching else 10 if self.want_preview else 3
+            rate = fps if watching else min(fps, 10) if self.want_preview else 3
             due += 1.0 / rate
             wait = due - time.perf_counter()
             if wait < -0.25:

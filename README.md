@@ -111,13 +111,15 @@ Notes:
 ![What the camera streams: digital 1080p into the sun and over mountains, analog 480p at noise 0, 40 and 80](docs/sitl-camera.jpg)
 
 **Start camera** in the GUI puts a camera in a vehicle's nose and serves what it sees as video, at
-`rtsp://127.0.0.1:8554/video`: H.264, 30 pictures a second. Give that address to a GCS's video settings or to any
-player (`ffplay rtsp://127.0.0.1:8554/video`, VLC); several can watch at once, over UDP or TCP. From another
-device, put this computer's address in place of `127.0.0.1` (the first start may bring up the Windows Firewall
-question for that). The picture also shows in the corner of the map: click it for a larger one.
+`rtsp://127.0.0.1:8554/video`: H.264, at 30 FPS unless you choose another rate. Give that address to a GCS's video
+settings or to any player (`ffplay rtsp://127.0.0.1:8554/video`, VLC); several can watch at once, over UDP or TCP.
+From another device, put this computer's address in place of `127.0.0.1` (the first start may bring up the
+Windows Firewall question for that). The picture also shows in the corner of the map: click it for a larger one.
 
 - The camera is on the selected vehicle, or the first one if none is selected, and follows the selection. With no
   vehicle running it shows the view from Home.
+- **FPS** is 15 to 60 in steps of 5, and like the mode can be changed while it streams; the line under the address
+  shows the rate actually reached, which at 1080p and the highest rates depends on the computer.
 - **Analog 480p**, **Digital 720p** or **Digital 1080p**, changed while it streams. Analog is a 4:3 composite-video
   picture, soft and with bleeding colours, and the **Analog noise** slider (0-100) weakens its signal as you drag:
   snow and sparkles first, then echoes, torn and rolling pictures and loss of colour, until at 100 little but
@@ -131,7 +133,7 @@ question for that). The picture also shows in the corner of the map: click it fo
 Notes:
 
 - It needs graphics with OpenGL 3.3, and while it is on takes about 600 MB of memory and half a processor core
-  (720p; a little more at 1080p). Nothing of it is loaded until the first **Start camera**.
+  (720p at 30 FPS; more at 1080p and at higher rates). Nothing of it is loaded until the first **Start camera**.
 - The camera's height is the vehicle's height above home on top of the map's height at home, and it is kept above
   the ground it shows. SITL's own ground is level, at home's height, unless a GCS supplies it terrain data: a
   vehicle flown at a hill skims up its slope in the video instead of hitting it.
