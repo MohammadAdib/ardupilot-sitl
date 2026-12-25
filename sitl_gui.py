@@ -961,6 +961,7 @@ def fmt(value, digits=1):
 
 class MapView:
     MIN_ZOOM, MAX_ZOOM = 2, 19
+    OPEN_ZOOM = 16          # how close the map opens, and shows a place it is sent to
 
     def __init__(self, parent, app):
         self.app = app
@@ -988,7 +989,7 @@ class MapView:
         self.small = tkfont.nametofont('TkDefaultFont').copy()
         self.small.configure(size=max(7, abs(self.small.cget('size')) - 1))
         self.tiles = TileCache(self.T)
-        self.zoom = 16
+        self.zoom = self.OPEN_ZOOM
         self.cx, self.cy = to_world(*DEFAULT_CENTER, self.zoom, self.T)
         self.snaps, self.selected, self.hits = [], set(), []
         self.autofit, self.fit_count = True, -1
@@ -1062,6 +1063,12 @@ class MapView:
             if not (m <= x - ox <= w - m and m <= y - oy <= h - m):
                 return False
         return True
+
+    def go_to(self, lat, lon):
+        """Shows a place, as close as the map opens. The first vehicle to appear still takes the map to itself."""
+        self.zoom = self.OPEN_ZOOM
+        self.cx, self.cy = to_world(lat, lon, self.zoom, self.T)
+        self.redraw()
 
     def fit_all(self):
         """Fit every vehicle now, and keep doing so until the user pans or zooms."""
@@ -1378,7 +1385,9 @@ class App:
         self.v_model = tk.StringVar(value=MODELS['plane'][0])
         self.model_cb = field('Model', ttk.Combobox(top, textvariable=self.v_model, values=MODELS['plane'], width=10))
         self.v_home = tk.StringVar(value=DEFAULT_HOME)
-        field('Home', ttk.Combobox(top, textvariable=self.v_home, values=read_locations(), width=26))
+        home = field('Home', ttk.Combobox(top, textvariable=self.v_home, values=read_locations(), width=26))
+        home.bind('<<ComboboxSelected>>', self.on_home)
+        home.bind('<Return>', self.on_home)
         self.v_swarm = tk.StringVar(value='1')
         field('Swarm', ttk.Spinbox(top, from_=1, to=MAX_INSTANCES, textvariable=self.v_swarm, width=4))
         self.v_spacing = tk.StringVar(value='10')
@@ -1562,6 +1571,12 @@ class App:
         models = MODELS[self.v_vehicle.get()]
         self.model_cb['values'] = models
         self.v_model.set(models[0])
+
+    def on_home(self, _e=None):
+        """A Home picked from the list, or typed and entered: with no vehicle on the map, the map goes there."""
+        place = location_of(self.v_home.get())
+        if place and not any(v.lat is not None for v in self.last.values()):
+            self.map.go_to(place[0], place[1])
 
     def busy_instances(self):
         with self.fleet.lock:
@@ -1942,7 +1957,7 @@ class App:
 
     def update_camera(self, snaps):
         """Every UI tick: which vehicle the camera is on (the first selected one, else the one it was on, else the
-        first), what the stream is doing, and the wind for its clouds."""
+        first; with none there is no stream), what the stream is doing, and the wind for its clouds."""
         feed = self.feed
         if feed is None:
             return
@@ -1963,11 +1978,12 @@ class App:
         st = feed.status
         if st.get('state') != 'running':
             text = 'Starting the camera ...'
+        elif not st['live'] or self.cam_inst is None:
+            text = 'No vehicle running: no stream. It starts with the next vehicle.'
         else:
             n = st['watching']
-            text = '%.0f FPS   \u00b7   %s   \u00b7   %s' % (
-                st['fps'], 'nobody watching' if n == 0 else '%d watching' % n,
-                'on #%d' % self.cam_inst if self.cam_inst is not None else 'no vehicle: the view from Home')
+            text = '%.0f FPS   \u00b7   %s   \u00b7   on #%d' % (
+                st['fps'], 'nobody watching' if n == 0 else '%d watching' % n, self.cam_inst)
             if st['online'] is False:
                 text += '   \u00b7   offline: no new map'
             elif st['loading'] > 60:       # a new place; the few tiles fetched ahead in flight are not worth a word
@@ -1985,11 +2001,14 @@ class App:
             return
         feed.preview_width = self.map.camera_width()
         p, feed.preview = feed.preview, None
-        if p is not None:
+        if not feed.status.get('live') or self.cam_inst is None:      # no vehicle: no picture
+            if self.cam_photo is not None:
+                self.map.draw_camera(None)
+                self.cam_photo = None
+        elif p is not None:
             w, h, rgb = p
             self.cam_photo = tk.PhotoImage(data=b'P6 %d %d 255\n' % (w, h) + rgb, format='ppm')
-            self.map.draw_camera(self.cam_photo, '%s   %s' % (
-                'Camera on #%d' % self.cam_inst if self.cam_inst is not None else 'Camera at Home', feed.mode))
+            self.map.draw_camera(self.cam_photo, 'Camera on #%d   %s' % (self.cam_inst, feed.mode))
         self.root.after(100, self.camera_tick)
 
     def on_camera_mode(self, _e=None):

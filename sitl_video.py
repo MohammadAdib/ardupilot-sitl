@@ -1249,6 +1249,7 @@ class RtspServer:
         self.clients = []
         self.sps = self.pps = None
         self.bitrate, self.fps = 0, FPS
+        self.live = False              # there is a stream to play: not before its first picture, nor after end()
         self.want_key = False
         self.closed = False
         threading.Thread(target=self._accept, daemon=True).start()
@@ -1283,7 +1284,30 @@ class RtspServer:
             return sum(1 for c in self.clients if c.playing)
 
     def set_stream(self, sps, pps, bitrate, fps):
+        """What the stream is, for the players that ask. From here on there is one."""
         self.sps, self.pps, self.bitrate, self.fps = sps, pps, bitrate, fps
+        self.live = True
+
+    def end(self):
+        """The stream is over, as when a camera loses power: its players are told and hung up on, and a player
+        that asks for it is turned away, until set_stream starts another."""
+        self.live = False
+        with self.lock:
+            clients, self.clients = self.clients, []
+        bye = self._report(time.time()) + struct.pack('>BBHI', 0x81, 203, 1, self.ssrc)
+        for c in clients:
+            if c.playing and c.transport == 'udp':        # over TCP the closed connection says it
+                try:
+                    self.rtcp.sendto(bye, c.rtcp_to)
+                except OSError:
+                    pass
+            c.close()
+
+    def _report(self, now):
+        """An RTCP sender report: ties the stream's clock to the time of day."""
+        ntp = now + 2208988800
+        return struct.pack('>BBHIIIIII', 0x80, 200, 6, self.ssrc, int(ntp), int(ntp % 1 * (1 << 32)), self.stamp,
+                           self.sent_packets & 0xFFFFFFFF, self.sent_bytes & 0xFFFFFFFF)
 
     # sending
     def send(self, nals, key, when):
@@ -1305,11 +1329,9 @@ class RtspServer:
         self.sent_bytes += sum(len(p) - 12 for p in packets)
         report = None
         now = time.time()
-        if now - self.reported > 3:        # a sender report: ties the stream's clock to the time of day
+        if now - self.reported > 3:
             self.reported = now
-            ntp = now + 2208988800
-            report = struct.pack('>BBHIIIIII', 0x80, 200, 6, self.ssrc, int(ntp), int(ntp % 1 * (1 << 32)), stamp,
-                                 self.sent_packets & 0xFFFFFFFF, self.sent_bytes & 0xFFFFFFFF)
+            report = self._report(now)
         with self.lock:
             clients = list(self.clients)
         for c in clients:
@@ -1442,13 +1464,9 @@ class RtspServer:
         session = 'Session: %s;timeout=%d' % (c.session, self.TIMEOUT)
         if method == 'OPTIONS':
             reply(200, 'OK', ['Public: OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN, GET_PARAMETER, SET_PARAMETER'])
+        elif method in ('DESCRIBE', 'SETUP', 'PLAY') and not self.live:      # no vehicle: nothing to play
+            reply(503, 'Service Unavailable')
         elif method == 'DESCRIBE':
-            end = time.time() + 5             # the first picture may still be on its way
-            while (self.sps is None or self.pps is None) and time.time() < end and not self.closed:
-                time.sleep(0.05)
-            if self.sps is None or self.pps is None:
-                reply(503, 'Service Unavailable')
-                return True
             sps, pps = self.sps, self.pps
             sdp = '\r\n'.join((
                 'v=0', 'o=- %d 1 IN IP4 %s' % (self.ssrc, c.sock.getsockname()[0]), 's=ArduPilot SITL camera',
@@ -1566,8 +1584,10 @@ class Track:
 
 
 class Feed(threading.Thread):
-    """Renders, encodes and serves the camera's stream. Set mode, fps, noise, track, wind and rest from outside,
-    at any time; read status and preview."""
+    """Renders, encodes and serves the camera's stream, for as long as its vehicle says where it is: without one
+    there is no stream. Set mode, fps, noise, track, wind and rest from outside, at any time; read status and
+    preview."""
+    HOLD = 1.5          # seconds the last view stays when the telemetry stops, or the camera moves to another vehicle
 
     def __init__(self, cache_dir, port=8554, host=''):
         super().__init__(daemon=True)
@@ -1577,7 +1597,7 @@ class Feed(threading.Thread):
         self.noise = 0.0              # the analog signal: 0 clean .. 100 lost
         self.track = None             # the vehicle the camera is on
         self.wind = (3.0, 1.0)        # metres a second east and north: moves the clouds
-        self.rest = None              # (lat, lon, heading in degrees): what to show without a vehicle
+        self.rest = None              # (lat, lon, heading in degrees): where the next vehicle is expected (Home)
         self.want_preview = False
         self.preview_width = 320
         self.preview = None           # (width, height, RGB bytes) of a small copy of the last picture
@@ -1620,7 +1640,7 @@ class Feed(threading.Thread):
         last = start = time.monotonic()
         due = time.perf_counter()
         frames, rate_t, made, burst = 0, start, 0.0, 0.0
-        shown = 0.0
+        shown = warmed = 0.0
         while self.running:
             now = time.monotonic()
             mode, fps = self.mode, self.fps
@@ -1629,6 +1649,23 @@ class Feed(threading.Thread):
                 encoder = Encoder(mode, fps)
                 server.want_key = True
             view = self._view(now)
+            if view is None:
+                # No vehicle: no stream. The map at Home is kept loaded meanwhile (a picture now and then, sent to
+                # no one), so the stream of the next vehicle starts with all of it there.
+                if server.live:
+                    server.end()
+                self.preview = None
+                if self.rest is not None and now - warmed >= 0.5:
+                    warmed = now
+                    renderer.render(self._rest(), 0.5, 0.0, self.wind)
+                self.status = {'state': 'running', 'live': False, 'fps': 0.0, 'watching': 0,
+                               'loading': renderer.loading(), 'online': self.store.online}
+                last, due, frames, rate_t, made = now, time.perf_counter(), 0, now, 0.0
+                end = time.perf_counter() + 0.1
+                while renderer.store.done and time.perf_counter() < end - 0.01:
+                    renderer.take_tiles(0.008)
+                time.sleep(max(0.0, end - time.perf_counter()))
+                continue
             m = MODES[renderer.mode]
             # A weak signal comes and goes: the slider sets how bad it is on average.
             burst += (np.random.random() - 0.5) * 0.9 * (now - last) ** 0.5 - (burst - 0.5) * 0.6 * (now - last)
@@ -1650,8 +1687,8 @@ class Feed(threading.Thread):
             frames += 1
             if now - rate_t >= 1.0:
                 made, frames, rate_t = frames / (now - rate_t), 0, now
-            self.status = {'state': 'running', 'fps': made, 'watching': watching, 'loading': renderer.loading(),
-                           'online': self.store.online}
+            self.status = {'state': 'running', 'live': True, 'fps': made, 'watching': watching,
+                           'loading': renderer.loading(), 'online': self.store.online}
             # Full rate while someone watches; a few pictures a second otherwise, which keeps the map loaded
             # and the stream ready to start at once.
             rate = fps if watching else min(fps, 10) if self.want_preview else 3
@@ -1665,21 +1702,26 @@ class Feed(threading.Thread):
             if wait > 0:
                 time.sleep(wait)
 
-    _rest_view = None
+    _held, _seen = None, -1e9
 
     def _view(self, now):
+        """What the camera sees, or None without a vehicle that says where it is."""
         track = self.track
         s = track.sample(now) if track is not None else None
         if s is None:
-            lat, lon, heading = self.rest or (0.0, 0.0, 0.0)
-            if self._rest_view is None or (self._rest_view['lat'], self._rest_view['lon']) != (lat, lon):
-                self._rest_view = dict(lat=lat, lon=lon, alt=-1e9, roll=0.0, pitch=0.0, yaw=math.radians(heading), shake=0.0)
-            return self._rest_view
+            return self._held if track is not None and now - self._seen < self.HOLD else None
         # Height above home on top of the map's height at home: SITL's own altitude above sea level needn't match the map's.
         ground = self._ground(track.home)
         alt = s['alt'] if ground is None else ground + s['above_home'] + CAMERA_HEIGHT
-        return dict(lat=s['lat'], lon=s['lon'], alt=alt, roll=s['roll'], pitch=s['pitch'], yaw=s['yaw'],
-                    shake=1.0 if track.armed else 0.0)
+        self._seen = now
+        self._held = dict(lat=s['lat'], lon=s['lon'], alt=alt, roll=s['roll'], pitch=s['pitch'], yaw=s['yaw'],
+                          shake=1.0 if track.armed else 0.0)
+        return self._held
+
+    def _rest(self):
+        """The view from the ground at rest: Home, looking along its heading."""
+        lat, lon, heading = self.rest
+        return dict(lat=lat, lon=lon, alt=-1e9, roll=0.0, pitch=0.0, yaw=math.radians(heading), shake=0.0)
 
     def _ground(self, place):
         """The map's height at a place (lat, lon), or None while it is being fetched or isn't known."""

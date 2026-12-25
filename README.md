@@ -80,6 +80,8 @@ tiles, and numpy, moderngl and PyAV for the [camera](#camera). The GUI itself is
 - finds every SITL instance on the machine however it was started (instances 0-99, through SERIAL2 TCP `5763+10N`,
   so a GCS can still use 5760 and UDP 14550) and shows them on a map with heading, trail and home, plus a list
   with mode, armed state, altitude, speed, battery and GPS
+- while no vehicle is running, shows the **Home** you pick on the map (a name from the list, or coordinates typed
+  and entered); the first vehicle to appear takes the map to itself
 - sends mode changes, arm/disarm and a one-click takeoff to the selected vehicles (copter: GUIDED, arm, takeoff;
   plane: TAKEOFF mode and arm, climbing to the given altitude)
 - stops single vehicles (**Stop vehicle**, or right-click one in the list or on the map), leaving the rest of their
@@ -116,8 +118,10 @@ settings or to any player (`ffplay rtsp://127.0.0.1:8554/video`, VLC); several c
 From another device, put this computer's address in place of `127.0.0.1` (the first start may bring up the
 Windows Firewall question for that). The picture also shows in the corner of the map: click it for a larger one.
 
-- The camera is on the selected vehicle, or the first one if none is selected, and follows the selection. With no
-  vehicle running it shows the view from Home.
+- The camera is on the selected vehicle, or the first one if none is selected, and follows the selection.
+- With no vehicle running there is no stream: when the last one stops, players are told the stream has ended, and
+  one that asks meanwhile is turned away (503). The camera stays on and the stream starts again with the next
+  vehicle, so a GCS that keeps retrying the address gets its picture back by itself.
 - **FPS** is 15 to 60 in steps of 5, and like the mode can be changed while it streams; the line under the address
   shows the rate actually reached, which at 1080p and the highest rates depends on the computer.
 - **Analog 480p**, **Digital 720p** or **Digital 1080p**, changed while it streams. Analog is a 4:3 composite-video
