@@ -68,18 +68,27 @@ is the quickest way to get it. From a clone:
 Run with no arguments, the launchers first install what the GUI needs and is missing: Python 3 (Windows, with
 `winget`) or python3 and python3-tk (Linux, with apt, dnf, pacman or zypper), plus Pillow for faster satellite
 tiles, and numpy, moderngl and PyAV for the [camera](#camera). The GUI itself is `sitl_gui.py` (`py sitl_gui.py` /
-`python3 sitl_gui.py`); it uses only Python 3.8+ with tkinter, and Pillow when it's there. Only its camera
-(`sitl_video.py`) needs the other packages: `pip install numpy moderngl av pillow`. It:
+`python3 sitl_gui.py`), with `sitl_ui.py` and `sitl_net.py` beside it; it uses only Python 3.8+ with tkinter, and
+Pillow when it's there. Only its camera (`sitl_video.py`) needs the other packages:
+`pip install numpy moderngl av pillow`.
 
-- starts copter/plane vehicles and swarms through `sitl.ps1` / `sitl.sh`, with the same options as the command
-  line, including the ports a GCS uses (**GCS TCP port**, **UDP out**), after checking no other program holds a
-  port they need
+What to start is along the top, the map takes the room there is, and the panel holds the vehicles, the commands for
+the selected ones, the wind, the camera and the log. The panel is beside the map in a wide window and under it in a
+tall one; drag the bar between them to resize it, or double-click the bar to undo that. The wind, camera and log fold
+down to their headings, which go on showing the wind, the stream and the newest message; the ones there is no room
+for fold by themselves, and open again when there is. Rest the pointer on a control to see what it does. The GUI:
+
+- starts copter/plane vehicles and swarms (**Count**) through `sitl.ps1` / `sitl.sh`, with the same options as the
+  command line, after checking no other program holds a port they need; **Options** has the less common ones: spacing,
+  speedup, instance, the ports a GCS uses (**GCS TCP port**, **UDP out**), **Reset parameters** (`-Wipe`) and
+  **Write logs** (`-Log`)
 - **Stop all** ends every SITL process on the computer, whoever started it (an earlier session, the command line,
   other programs), and waits until they are gone, so the next **Start** finds every instance and port free; closing
   the window stops only the vehicles it started
 - finds every SITL instance on the machine however it was started (instances 0-99, through SERIAL2 TCP `5763+10N`,
   so a GCS can still use 5760 and UDP 14550) and shows them on a map with heading, trail and home, plus a list
-  with mode, armed state, altitude, speed, battery and GPS
+  with mode, armed state, altitude, speed, battery and GPS; click a vehicle in either to select it, Ctrl- or
+  Shift-click for several
 - while no vehicle is running, shows the **Home** you pick on the map (a name from the list, or coordinates typed
   and entered); the first vehicle to appear takes the map to itself
 - sends mode changes, arm/disarm and a one-click takeoff to the selected vehicles (copter: GUIDED, arm, takeoff;
@@ -91,7 +100,7 @@ tiles, and numpy, moderngl and PyAV for the [camera](#camera). The GUI itself is
   vehicles started later get the same wind
 - puts a **camera** in a vehicle's nose and serves what it sees as RTSP video for a GCS or any player: analog
   480p with a noise slider, or digital 720p or 1080p (see [Camera](#camera))
-- shows each vehicle's messages (PreArm failures and so on) and the launcher output
+- shows each vehicle's messages (PreArm failures and so on) and the launcher's output, in the **Log**
 
 Notes:
 
@@ -99,7 +108,7 @@ Notes:
   in LOITER, ALT_HOLD or CIRCLE sinks to the ground.
 - Wind direction is where the wind blows from. SITL's default profile builds the wind up from nothing at the
   ground to full speed at 60 m (`SIM_WIND_T`, `SIM_WIND_T_ALT`). Like any parameter, the wind is saved in each
-  instance's eeprom, so it is still there next launch unless changed (Calm) or wiped (`-Wipe`).
+  instance's eeprom, so it is still there next launch unless changed (**Calm**) or wiped (**Reset parameters**, `-Wipe`).
 - The map is Esri World Imagery (satellite) or OpenStreetMap (streets), cached in `.cache/tiles`. Tk can't decode
   Esri's JPEG tiles, so without Pillow Esri renders each tile as a PNG, which makes the first load of an area slower.
   The camera keeps its tiles in the same cache. Closing the window trims it to 300 MB, oldest downloads first.
@@ -122,7 +131,7 @@ Windows Firewall question for that). The picture also shows in the corner of the
 - With no vehicle running there is no stream: when the last one stops, players are told the stream has ended, and
   one that asks meanwhile is turned away (503). The camera stays on and the stream starts again with the next
   vehicle, so a GCS that keeps retrying the address gets its picture back by itself.
-- **FPS** is 15 to 60 in steps of 5, and like the mode can be changed while it streams; the line under the address
+- **FPS** is 15 to 60 in steps of 5, and like the mode can be changed while it streams; the **Camera** heading
   shows the rate actually reached, which at 1080p and the highest rates depends on the computer.
 - **Analog 480p**, **Digital 720p** or **Digital 1080p**, changed while it streams. Analog is a 4:3 composite-video
   picture, soft and with bleeding colours, and the **Analog noise** slider (0-100) weakens its signal as you drag:
@@ -204,7 +213,8 @@ Named locations are resolved by the scripts themselves: the binary only reads th
 - The source build lives in `.build/ardupilot`; if it is interrupted, rerun the same command to resume.
 - `sitl.sh` also accepts the `sitl.ps1` spellings (`-Home`, `-Speedup`, `-WaitForGcs`, ...).
 - Inside WSL, use `sitl.sh` (native Linux build); from Windows itself, use `sitl.ps1`.
-- Every push to `main` runs `.github/workflows/release.yml`: PyInstaller turns `sitl_gui.py`, `sitl_video.py` and
+- Every push to `main` runs `.github/workflows/release.yml`: it tests the GUI (`python tests/test_gui.py`, which needs
+  no SITL and leaves running ones alone); then PyInstaller turns `sitl_gui.py`, the modules beside it and
   the libraries the camera needs into an .exe, Inno Setup
   (`installer/ardupilot-sitl.iss`) packs it with the SITL builds, and the one `latest` release gets the new installer
   (its tag moves to the new commit, so the download link never changes). The installed app keeps SITL's `runN`

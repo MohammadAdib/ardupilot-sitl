@@ -1,4 +1,4 @@
-# On every push to main: build the GUI into an .exe, wrap it and the SITL builds in a Windows
+# On every push to main: test the GUI, build it into an .exe, wrap it and the SITL builds in a Windows
 # installer, and refresh the one "latest" release with it. The release is updated in place
 # (its tag moved to the new commit, its installer replaced), so there is only ever one, and
 #   https://github.com/<owner>/<repo>/releases/latest/download/ArduPilot-SITL-Setup.exe
@@ -26,6 +26,9 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v7
+
+      - name: Test the GUI
+        run: python tests/test_gui.py -v
 
       - name: Build the GUI exe (PyInstaller)
         run: |

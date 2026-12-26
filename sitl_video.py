@@ -14,7 +14,6 @@ import base64
 import collections
 import fractions
 import hashlib
-import http.client
 import io
 import itertools
 import math
@@ -30,6 +29,8 @@ import av
 import numpy as np
 import moderngl
 from PIL import Image
+
+import sitl_net
 
 USER_AGENT = 'ardupilot-sitl-gui/1.0'
 ESRI_TILE = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/%d/%d/%d'
@@ -156,28 +157,19 @@ class TileStore:
         return np.maximum(heights, 0.0)       # the tiles hold the sea floor too: the sea is level
 
     def _download(self, url, path):
-        # One connection per worker and server, kept open: a new TLS handshake for every tile takes several times as long.
-        host, _, rest = url[len('https://'):].partition('/')
-        conns = self.local.__dict__.setdefault('conns', {})
-        for retry in (False, True):
-            conn = conns.get(host)
-            try:
-                if conn is None:
-                    conn = conns[host] = http.client.HTTPSConnection(host, timeout=10)
-                conn.request('GET', '/' + rest, headers={'User-Agent': USER_AGENT})
-                reply = conn.getresponse()
-                data = reply.read()
-                break
-            except (OSError, http.client.HTTPException):      # a kept connection the server has closed, or no network
-                conns.pop(host, None)
-                conn.close()
-                if retry:
-                    self.online = False
-                    return b''
+        # One connection per worker and server, kept open: see sitl_net.
+        fetcher = self.local.__dict__.get('fetcher')
+        if fetcher is None:
+            fetcher = self.local.fetcher = sitl_net.Fetcher(USER_AGENT)
+        try:
+            status, data = fetcher.get(url)
+        except OSError:
+            self.online = False
+            return b''
         self.online = True
-        if reply.status in (403, 404):
+        if status in (403, 404):
             return EMPTY
-        if reply.status != 200:
+        if status != 200:
             return b''
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)

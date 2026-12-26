@@ -6,6 +6,7 @@ view from a vehicle's nose as RTSP video.
     python3 sitl_gui.py          (Windows: py sitl_gui.py, or pyw sitl_gui.py without a console window)
 
 Standard library only: Python 3.8+ with tkinter (Debian, Ubuntu, Raspberry Pi OS: sudo apt install python3-tk).
+Its look and layout pieces are in sitl_ui.py and its tile fetching in sitl_net.py, both beside this file.
 Vehicles are started through sitl.ps1 / sitl.sh, so they get the same params, ports and run directories
 as a command-line launch, and closing the window stops them.
 
@@ -36,14 +37,16 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 
 try:
     import tkinter as tk
-    from tkinter import font as tkfont, messagebox, ttk
+    from tkinter import messagebox, ttk
 except ImportError:
     sys.exit('sitl_gui.py needs tkinter. On Debian, Ubuntu or Raspberry Pi OS: sudo apt install python3-tk')
+
+import sitl_net
+import sitl_ui as ui
+from sitl_ui import INK, PANEL, WELL, FIELD, LINE, EDGE, TEXT, DIM, FAINT, GO, STOP, CAUTION, SELECT, SELECT_BG, ERR, WARN
 
 # Folder with sitl.ps1, copter/, plane/ ...: next to the script, or next to the .exe when
 # built with PyInstaller (the Windows installer), whose own files unpack elsewhere.
@@ -63,11 +66,8 @@ CAMERA_PORT = 8554             # RTSP port of the camera's stream
 CAMERA_HOST = ''               # the address it listens on: all of this computer's, so other devices can watch too
 CACHE_LIMIT = 300 << 20        # bytes of map tiles kept in .cache/tiles from one run to the next
 
-# Dark theme
-BG, PANEL, FIELD, BORDER, HOVER = '#1b1d21', '#212429', '#2a2e35', '#383d45', '#343943'
-FG, DIM, ACCENT, ACCENT_HI = '#e4e7eb', '#8d949e', '#2f7cf6', '#4a8ff8'
-DANGER, DANGER_HI, ERR, WARN = '#b9372c', '#d0463a', '#ff6b6b', '#f5b942'
-MAP_BG, TILE_EMPTY, TILE_LINE = '#15171a', '#1a1c20', '#24272c'
+# The theme's colours are sitl_ui's. These are the map's own: where no tile has come yet, and the vehicles'.
+MAP_BG, TILE_EMPTY, TILE_LINE = '#131313', '#191919', '#252525'
 PALETTE = ('#ff5c5c', '#4da3ff', '#3ddc84', '#ffb347', '#c084fc',
            '#ff7ac6', '#2dd4bf', '#facc15', '#a3e635', '#fb923c')
 
@@ -888,6 +888,7 @@ class TileCache:
         return got
 
     def _worker(self):
+        fetcher = sitl_net.Fetcher(USER_AGENT)       # this worker's connections, kept open from tile to tile
         while True:
             key = self.todo.get()
             if key not in self.visible:
@@ -902,20 +903,17 @@ class TileCache:
                 fresh = time.time() - os.path.getmtime(path) < self.MAX_AGE
             except OSError:
                 pass
-            data = cached if fresh else self._download(url, path) or cached
+            data = cached if fresh else self._download(fetcher, url, path) or cached
             self.done.put((key, to_png(data, self.px)))
 
-    def _download(self, url, path):
+    def _download(self, fetcher, url, path):
         try:
-            req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
-            with urllib.request.urlopen(req, timeout=10) as r:
-                data = r.read()
-            self.online = True
-        except urllib.error.HTTPError:
-            self.online = True
-            return b''
-        except Exception:
+            status, data = fetcher.get(url)
+        except OSError:
             self.online = False
+            return b''
+        self.online = True
+        if status != 200:
             return b''
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -960,34 +958,21 @@ def fmt(value, digits=1):
 
 
 class MapView:
+    """The map, and on it everything that belongs to the map: its own controls (zoom, fit, follow, the kind of
+    map), the scale, the wind and the camera's picture, all drawn on the canvas so the map keeps the whole pane."""
     MIN_ZOOM, MAX_ZOOM = 2, 19
     OPEN_ZOOM = 16          # how close the map opens, and shows a place it is sent to
 
     def __init__(self, parent, app):
-        self.app = app
+        self.app, self.th = app, app.theme
         self.s = s = app.scale
         self.T = 512 if s >= 1.5 else 256      # on-screen tile size: retina tiles on high-DPI screens
-        self.frame = ttk.Frame(parent)
-        bar = ttk.Frame(self.frame, padding=(6, 6, 6, 4))
-        bar.pack(fill='x')
-        ttk.Button(bar, text='Fit all', command=self.fit_all).pack(side='left')
-        ttk.Button(bar, text='+', width=3, command=lambda: self.zoom_by(1)).pack(side='left', padx=(6, 0))
-        ttk.Button(bar, text='\u2212', width=3, command=lambda: self.zoom_by(-1)).pack(side='left', padx=(2, 0))
+        self.frame = tk.Frame(parent, background=MAP_BG)
         self.follow = tk.BooleanVar()
-        ttk.Checkbutton(bar, text='Follow selected', variable=self.follow).pack(side='left', padx=(12, 0))
         self.v_style = tk.StringVar(value='Satellite')
-        cb = ttk.Combobox(bar, textvariable=self.v_style, values=tuple(MAP_STYLES), state='readonly', width=9)
-        cb.pack(side='right')
-        cb.bind('<<ComboboxSelected>>', self.on_style)
-        ttk.Label(bar, text='Map', style='Dim.TLabel').pack(side='right', padx=(12, 4))
-        self.coord = ttk.Label(bar, style='Dim.TLabel')
-        self.coord.pack(side='right')
         self.canvas = c = tk.Canvas(self.frame, bg=MAP_BG, highlightthickness=0, borderwidth=0)
         c.pack(fill='both', expand=True)
-        self.font = tkfont.nametofont('TkDefaultFont').copy()
-        self.font.configure(weight='bold')
-        self.small = tkfont.nametofont('TkDefaultFont').copy()
-        self.small.configure(size=max(7, abs(self.small.cget('size')) - 1))
+        self.font, self.small = self.th.strong, self.th.small
         self.tiles = TileCache(self.T)
         self.zoom = self.OPEN_ZOOM
         self.cx, self.cy = to_world(*DEFAULT_CENTER, self.zoom, self.T)
@@ -996,16 +981,21 @@ class MapView:
         self.had_vehicles = False
         self.press = None
         self.dirty = True
-        self.cam_image, self.cam_box, self.cam_big = None, None, False
+        self.cam_image, self.cam_box, self.cam_big, self.cam_text = None, None, False, ''
+        self.controls = []        # what can be clicked on the map itself: (x0, y0, x1, y1, name, action)
+        self.over = None          # the name of the control under the pointer
+        self.cursor = ''          # where the pointer is, as text
+        self.coord_item = None
         c.bind('<Configure>', lambda e: self.redraw())
         c.bind('<ButtonPress-1>', self.on_press)
         c.bind('<B1-Motion>', self.on_drag)
         c.bind('<ButtonRelease-1>', self.on_release)
-        c.bind('<Double-Button-1>', lambda e: self.zoom_at(e.x, e.y, 1))
+        c.bind('<Double-Button-1>', self.on_double)
         c.bind('<MouseWheel>', lambda e: self.zoom_at(e.x, e.y, 1 if e.delta > 0 else -1))
         c.bind('<Button-4>', lambda e: self.zoom_at(e.x, e.y, 1))
         c.bind('<Button-5>', lambda e: self.zoom_at(e.x, e.y, -1))
         c.bind('<Motion>', self.on_motion)
+        c.bind('<Leave>', self.on_leave)
         c.bind('<Button-3>', self.on_menu)
 
     # view
@@ -1016,9 +1006,17 @@ class MapView:
         self.draw_tiles()
         self.draw_vehicles()
 
-    def on_style(self, _e=None):
-        self.tiles.style = self.v_style.get()
+    def set_style(self, name):
+        self.v_style.set(name)
+        self.tiles.style = name
         self.redraw()
+
+    def toggle_follow(self):
+        self.follow.set(not self.follow.get())
+        if self.follow.get() and self.snaps:
+            self.update(self.snaps, self.selected)
+        else:
+            self.draw_vehicles()
 
     def update(self, snaps, selected):
         """Called by the UI tick with fresh vehicle snapshots."""
@@ -1130,7 +1128,7 @@ class MapView:
             if v.home:
                 x, y = scr(*v.home)
                 r = 7 * s
-                c.create_oval(x - r, y - r, x + r, y + r, outline=v.color, width=1.5 * s, fill=BG, tags='veh')
+                c.create_oval(x - r, y - r, x + r, y + r, outline=v.color, width=1.5 * s, fill=INK, tags='veh')
                 c.create_text(x, y, text='H', fill=v.color, font=self.small, tags='veh')
         self.hits = []
         for v in shown:
@@ -1146,87 +1144,180 @@ class MapView:
             for dx, dy in ((0, -13), (8, 9), (0, 4), (-8, 9)):   # arrow pointing north, rotated to heading
                 dx, dy = dx * s, dy * s
                 poly += (x + dx * ca - dy * sa, y + dx * sa + dy * ca)
-            c.create_polygon(poly, fill=v.color, outline='#0d0e10', width=1.5 * s, tags='veh')
+            c.create_polygon(poly, fill=v.color, outline=INK, width=1.5 * s, tags='veh')
             text = '#%d  %s  %s m' % (v.inst, v.mode, fmt(v.alt, 0)) if sel else '#%d' % v.inst
-            t = c.create_text(x + 16 * s, y - 14 * s, text=text, anchor='w', font=self.font, fill=FG, tags='veh')
+            t = c.create_text(x + 17 * s, y - 15 * s, text=text, anchor='w', font=self.font, fill=TEXT, tags='veh')
             x0, y0, x1, y1 = c.bbox(t)
-            b = c.create_rectangle(x0 - 4, y0 - 1, x1 + 4, y1 + 1, fill=BG, outline=v.color, tags='veh')
+            b = c.create_rectangle(x0 - 5 * s, y0 - 2 * s, x1 + 5 * s, y1 + 2 * s, fill=INK, outline=v.color,
+                                   tags='veh')
             c.tag_lower(b, t)
         self.draw_overlay()
         c.tag_raise('cam')
 
+    def glass(self, x0, y0, x1, y1, fill=INK, border=LINE, opacity=0.84, radius=7, tag='ui'):
+        """A see-through plate on the map, for what is drawn over it."""
+        img = self.th.panel(x1 - x0, y1 - y0, fill, border, radius, opacity)
+        return self.canvas.create_image(int(x0), int(y0), image=img, anchor='nw', tags=tag)
+
     def draw_overlay(self):
-        c, s = self.canvas, self.s
+        """The map's own controls and readings. Bottom right: zoom, fit, follow. Bottom left: the scale and the
+        kind of map. Top right: the wind. (Top left is the camera's.)"""
+        c, s, th = self.canvas, self.s, self.th
+        c.delete('ui')
+        self.controls, self.coord_item = [], None
         w, h = c.winfo_width(), c.winfo_height()
-        t = c.create_text(w - 6, h - 4, text=MAP_STYLES[self.tiles.style], anchor='se',
-                          font=self.small, fill=DIM, tags='veh')
+        if w < 60 * s or h < 60 * s:
+            return
+        m, bh, gap = int(10 * s), int(28 * s), int(6 * s)
+
+        def chip(x, y, text, name, action, on=False, right=False, width=None, font=None):
+            """A button at x (its left edge, or its right one), y its top; returns where the next one goes."""
+            font = font or th.font
+            cw = int(width or font.measure(text) + 22 * s)
+            x0 = x - cw if right else x
+            hot = self.over == name
+            fill, edge, fg = (SELECT_BG, SELECT, '#ffffff') if on else (FIELD, EDGE, TEXT) if hot else (INK, LINE, TEXT)
+            self.glass(x0, y, x0 + cw, y + bh, fill, edge, 0.95 if on or hot else 0.84)
+            c.create_text(x0 + cw / 2, y + bh / 2, text=text, font=font, fill=fg, tags='ui')
+            self.controls.append((x0, y, x0 + cw, y + bh, name, action))
+            return x0 - gap if right else x0 + cw + gap
+
+        # whose map this is, along the bottom
+        t = c.create_text(w - m, h - int(5 * s), text=MAP_STYLES[self.tiles.style], anchor='se', font=self.small,
+                          fill=DIM, tags='ui')
         x0, y0, x1, y1 = c.bbox(t)
-        c.tag_lower(c.create_rectangle(x0 - 6, y0 - 2, w, h, fill=BG, outline='', tags='veh'), t)
-        # scale bar: the longest 1/2/5 x 10^k metres that fits in ~110 px
+        c.tag_lower(self.glass(x0 - 6 * s, y0 - 2 * s, x1 + 6 * s, y1 + 2 * s, INK, None, 0.72, 5), t)
+        row = y0 - int(8 * s) - bh
+
+        # zoom, fit, follow: bottom right
+        x = chip(w - m, row, '+', 'in', lambda: self.zoom_by(1), right=True, width=bh, font=th.title)
+        x = chip(x, row, '\u2013', 'out', lambda: self.zoom_by(-1), right=True, width=bh, font=th.title)
+        x = chip(x, row, 'Fit all', 'fit', self.fit_all, right=True)
+        x = chip(x, row, 'Follow selected' if w > 560 * s else 'Follow', 'follow', self.toggle_follow,
+                 on=self.follow.get(), right=True)
+
+        # the scale: the longest 1/2/5 x 10^k metres that fits in ~110 px; and where the pointer is
         lat, _ = from_world(self.cx, self.cy, self.zoom, self.T)
         mpp = 156543.03392 * 256 / self.T * math.cos(math.radians(lat)) / (1 << self.zoom)
         target = 110 * s * mpp
         k = 10 ** math.floor(math.log10(target))
-        m = max(d * k for d in (1, 2, 5) if d * k <= target)
-        px = m / mpp
-        x, y = 14 * s, h - 14 * s
-        c.create_line(x, y - 5 * s, x, y, x + px, y, x + px, y - 5 * s, fill=FG, width=1.5 * s, tags='veh')
-        c.create_text(x + px / 2, y - 4 * s, text='%g km' % (m / 1000) if m >= 1000 else '%g m' % m,
-                      anchor='s', font=self.small, fill=FG, tags='veh')
+        metres = max(d * k for d in (1, 2, 5) if d * k <= target)
+        bar = metres / mpp
+        wide = int(bar + 20 * s)
+        place = th.figure_small.measure('-000.000000, -000.000000') + int(18 * s)
+        left = m + wide + (gap + place if self.cursor else 0)
+        if left + gap > x and self.cursor:           # no room for the pointer's place beside the buttons
+            left -= gap + place
+        y = row if left + gap <= x else row - bh - gap
+        self.glass(m, y, m + wide, y + bh)
+        bx, by = m + 10 * s, y + bh - 7 * s
+        c.create_line(bx, by - 4 * s, bx, by, bx + bar, by, bx + bar, by - 4 * s, fill=TEXT, width=1.5 * s, tags='ui')
+        c.create_text(bx + bar / 2, y + 9 * s, text='%g km' % (metres / 1000) if metres >= 1000 else '%g m' % metres,
+                      font=th.figure_small, fill=TEXT, tags='ui')
+        if self.cursor and left > m + wide:
+            px0 = m + wide + gap
+            self.glass(px0, y, px0 + place, y + bh)
+            self.coord_item = c.create_text(px0 + place / 2, y + bh / 2, text=self.cursor, font=th.figure_small,
+                                            fill=DIM, tags='ui')
+
+        # the kind of map, above the scale
+        y -= bh + gap
+        names = list(MAP_STYLES)
+        widths = [int(th.font.measure(n) + 22 * s) for n in names]
+        self.glass(m, y, m + sum(widths), y + bh)
+        x = m
+        for name, cw in zip(names, widths):
+            chosen, hot = name == self.tiles.style, self.over == 'map ' + name
+            if chosen or hot:
+                self.glass(x + 2 * s, y + 2 * s, x + cw - 2 * s, y + bh - 2 * s, FIELD, EDGE if chosen else None,
+                           1.0 if chosen else 0.6, 5)
+            c.create_text(x + cw / 2, y + bh / 2, text=name, font=th.font, fill=TEXT if chosen or hot else DIM, tags='ui')
+            self.controls.append((x, y, x + cw, y + bh, 'map ' + name, lambda n=name: self.set_style(n)))
+            x += cw
+
+        if self.tiles.online is False:
+            text = 'Offline: only the map already loaded shows'
+            tw = int(th.font.measure(text) + 24 * s)
+            self.glass((w - tw) / 2, m, (w + tw) / 2, m + bh, INK, CAUTION, 0.9)
+            c.create_text(w / 2, m + bh / 2, text=text, font=th.font, fill=CAUTION, tags='ui')
         self.draw_wind()
 
     def draw_wind(self):
-        """Wind dial in the top-right corner: the arrow points the way the wind blows."""
+        """The wind, top right: the arrow points the way the air moves. A click opens the wind's settings."""
         wind = self.app.wind
         if not wind.known:
             return
-        c, s = self.canvas, self.s
-        r = 28 * s
-        cx, cy = c.winfo_width() - r - 16 * s, r + 14 * s
-        c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=BG, outline=BORDER, width=1.5 * s, tags='veh')
-        c.create_text(cx, cy - r + 8 * s, text='N', fill=DIM, font=self.small, tags='veh')
+        c, s, th = self.canvas, self.s, self.th
+        w = c.winfo_width()
+        r, m = int(26 * s), int(10 * s)
+        cx, cy = w - m - r, m + r
+        hot = self.over == 'wind'
+        c.create_image(cx - r, cy - r, image=th.panel(2 * r, 2 * r, FIELD if hot else INK, EDGE if hot else LINE, 26, 0.86),
+                       anchor='nw', tags='ui')
+        c.create_text(cx, cy - r + 8 * s, text='N', fill=DIM, font=self.small, tags='ui')
         calm = wind.now_speed < 0.05
         if not calm:
             a = math.radians(wind.now_dir + 180)
-            dx, dy = math.sin(a) * r * 0.62, -math.cos(a) * r * 0.62
-            c.create_line(cx - dx, cy - dy, cx + dx, cy + dy, arrow='last', fill='#7dd3fc', width=3 * s,
-                          arrowshape=(11 * s, 13 * s, 5 * s), tags='veh')
-        text = 'calm' if calm else 'from %03d°  %.1f m/s' % (round(wind.now_dir) % 360, wind.now_speed)
-        t = c.create_text(c.winfo_width() - 10 * s, cy + r + 8 * s, text=text, anchor='ne', font=self.small,
-                          fill=FG, tags='veh')
-        x0, y0, x1, y1 = c.bbox(t)
-        c.tag_lower(c.create_rectangle(x0 - 5, y0 - 2, x1 + 5, y1 + 2, fill=BG, outline='', tags='veh'), t)
+            dx, dy = math.sin(a) * r * 0.6, -math.cos(a) * r * 0.6
+            c.create_line(cx - dx, cy - dy, cx + dx, cy + dy, arrow='last', fill=SELECT, width=3 * s,
+                          arrowshape=(10 * s, 12 * s, 5 * s), tags='ui')
+        text = 'calm' if calm else '%03d\u00b0  %.1f m/s' % (round(wind.now_dir) % 360, wind.now_speed)
+        tw = int(th.figure_small.measure('000\u00b0  00.0 m/s') + 16 * s)
+        y = cy + r + int(5 * s)
+        self.glass(w - m - tw, y, w - m, y + 20 * s, INK, None, 0.8, 5)
+        c.create_text(w - m - tw / 2, y + 10 * s, text=text, font=th.figure_small, fill=TEXT, tags='ui')
+        self.controls.append((cx - r, cy - r, cx + r, y + 20 * s, 'wind', lambda: self.app.show_section(self.app.wind_sec)))
 
+    # the camera's picture, top left
     def camera_width(self):
-        """Pixels across the camera's picture in the map's corner (a click on it makes it large or small)."""
-        return int(min((640 if self.cam_big else 320) * self.s, self.canvas.winfo_width() - 24 * self.s))
+        """Pixels across the camera's picture in the map's corner (a click on it makes it large or small): as much
+        as the map has room for, beside the wind and above its own controls."""
+        c, s = self.canvas, self.s
+        room = c.winfo_width() - 26 * s - (72 * s if self.app.wind.known else 0)
+        tall = (c.winfo_height() - 150 * s) * 4 / 3
+        return int(max(120 * s, min((640 if self.cam_big else 320) * s, room, tall)))
 
     def draw_camera(self, image, text=''):
         """The camera's picture in the top-left corner, with a line of text under it. None takes it away."""
         c, s = self.canvas, self.s
         c.delete('cam')
-        self.cam_image, self.cam_box = image, None
+        self.cam_image, self.cam_box, self.cam_text = image, None, text
         if image is None:
             return
-        x, y, w, h = 10 * s, 10 * s, image.width(), image.height()
-        self.cam_box = (x, y, x + w, y + h + 18 * s)
-        c.create_rectangle(x - 1, y - 1, x + w, y + h + 18 * s, fill=BG, outline=BORDER, tags='cam')
+        pad, cap = int(4 * s), int(22 * s)
+        x, y, w, h = int(10 * s) + pad, int(10 * s) + pad, image.width(), image.height()
+        self.cam_box = (x - pad, y - pad, x + w + pad, y + h + cap + pad)
+        self.glass(*self.cam_box, fill=INK, border=EDGE if self.over == 'camera' else LINE, opacity=0.94, radius=8,
+                   tag='cam')
         c.create_image(x, y, image=image, anchor='nw', tags='cam')
-        c.create_text(x + 6 * s, y + h + 9 * s, text=text, anchor='w', font=self.small, fill=DIM, tags='cam')
+        c.create_text(x + 4 * s, y + h + cap / 2 + 2 * s, text=text, anchor='w', font=self.small, fill=TEXT, tags='cam')
+        hint = 'Click for smaller' if self.cam_big else 'Click for larger'
+        if self.small.measure(text + hint) + 30 * s < w:
+            c.create_text(x + w - 4 * s, y + h + cap / 2 + 2 * s, text=hint, anchor='e', font=self.small, fill=FAINT,
+                          tags='cam')
 
     # mouse
-    def on_press(self, e):
+    def control_at(self, x, y):
+        for x0, y0, x1, y1, name, action in self.controls:
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return name, action
         b = self.cam_box
-        if b and b[0] <= e.x <= b[2] and b[1] <= e.y <= b[3]:
-            self.cam_big = not self.cam_big
-            self.press = None
-            return
-        self.press = [e.x, e.y, self.cx, self.cy, False]
+        if b and b[0] <= x <= b[2] and b[1] <= y <= b[3]:
+            return 'camera', self.toggle_camera_size
+        return None, None
+
+    def toggle_camera_size(self):
+        self.cam_big = not self.cam_big
+
+    def on_press(self, e):
+        self.canvas.focus_set()
+        name, _ = self.control_at(e.x, e.y)
+        self.press = [e.x, e.y, self.cx, self.cy, False, name]
 
     def on_drag(self, e):
-        if not self.press:
+        if not self.press or self.press[5]:
             return
-        x0, y0, cx, cy, moved = self.press
+        x0, y0, cx, cy, moved, _ = self.press
         if not moved and abs(e.x - x0) + abs(e.y - y0) > 3:
             self.press[4] = True
             self.autofit = False
@@ -1236,80 +1327,302 @@ class MapView:
             self.redraw()
 
     def on_release(self, e):
-        if self.press and not self.press[4]:
+        press, self.press = self.press, None
+        if not press:
+            return
+        if press[5]:                      # a control: it acts if the button comes up on it too
+            name, action = self.control_at(e.x, e.y)
+            if name == press[5]:
+                action()
+                self.draw_vehicles()
+        elif not press[4]:
             ctrl = bool(e.state & 0x4)
-            hit = min(self.hits, key=lambda h: (h[1] - e.x) ** 2 + (h[2] - e.y) ** 2, default=None)
-            if hit and (hit[1] - e.x) ** 2 + (hit[2] - e.y) ** 2 <= (18 * self.s) ** 2:
-                self.app.select_vehicle(hit[0], toggle=ctrl)
+            inst = self.vehicle_at(e.x, e.y)
+            if inst is not None:
+                self.app.select_vehicle(inst, toggle=ctrl)
             elif not ctrl:
                 self.app.select_vehicle(None)
-        self.press = None
+
+    def vehicle_at(self, x, y):
+        hit = min(self.hits, key=lambda h: (h[1] - x) ** 2 + (h[2] - y) ** 2, default=None)
+        return hit[0] if hit and (hit[1] - x) ** 2 + (hit[2] - y) ** 2 <= (18 * self.s) ** 2 else None
+
+    def on_double(self, e):
+        """A second click soon after the first. On the bare map it zooms in; on a control or a vehicle it is one
+        more click (Tk otherwise keeps it from them, and + pressed twice would zoom once)."""
+        if self.control_at(e.x, e.y)[0] is None and self.vehicle_at(e.x, e.y) is None:
+            self.zoom_at(e.x, e.y, 1)
+        else:
+            self.on_press(e)
 
     def on_menu(self, e):
         """Right-click on a vehicle: select it (unless it already is) and offer the vehicle menu."""
-        hit = min(self.hits, key=lambda h: (h[1] - e.x) ** 2 + (h[2] - e.y) ** 2, default=None)
-        if hit and (hit[1] - e.x) ** 2 + (hit[2] - e.y) ** 2 <= (18 * self.s) ** 2:
-            if str(hit[0]) not in self.app.tree.selection():
-                self.app.select_vehicle(hit[0])
+        inst = self.vehicle_at(e.x, e.y)
+        if inst is not None:
+            if inst not in self.app.roster.chosen:
+                self.app.select_vehicle(inst)
             self.app.popup_menu(e)
 
     def on_motion(self, e):
         ox, oy = self.origin()
         lat, lon = from_world(ox + e.x, oy + e.y, self.zoom, self.T)
-        self.coord.configure(text='%.6f, %.6f' % (lat, lon))
+        first, self.cursor = not self.cursor, '%.6f, %.6f' % (lat, lon)
+        name, _ = self.control_at(e.x, e.y)
+        if name != self.over or first:
+            self.over = name
+            self.canvas.configure(cursor='hand2' if name else '')
+            self.draw_vehicles()
+            if self.cam_image is not None:
+                self.draw_camera(self.cam_image, self.cam_text)
+        elif self.coord_item:
+            self.canvas.itemconfigure(self.coord_item, text=self.cursor)
+
+    def on_leave(self, _e=None):
+        if self.over or self.cursor:
+            self.over, self.cursor = None, ''
+            self.canvas.configure(cursor='')
+            self.draw_vehicles()
+
+
+class Roster:
+    """The vehicles, one strip each in the colour it has on the map: its number, what it is and what it is doing,
+    then how high, how fast, how much battery and what GPS. The strips are one line where there is the width for
+    it and two where there isn't. Click to select; Ctrl or Shift for several; right-click for more."""
+
+    def __init__(self, parent, app):
+        self.app, self.th = app, app.theme
+        self.s = s = app.scale
+        self.frame = ttk.Frame(parent, style='Well.TFrame', padding=int(4 * s))
+        self.canvas = c = tk.Canvas(self.frame, bg=WELL, highlightthickness=0, borderwidth=0, height=int(108 * s),
+                                    width=int(200 * s), takefocus=True)
+        c.pack(fill='both', expand=True)
+        self.rows = []              # Snaps, by instance
+        self.chosen = set()         # the selected instances
+        self.anchor = None          # where a Shift-click's range starts
+        self.top = 0                # pixels scrolled
+        self.over = None            # the instance under the pointer
+        self.note = None            # (headline, line under it) for when there are no vehicles
+        self.grab = None
+        c.bind('<Configure>', lambda e: self.draw())
+        c.bind('<ButtonPress-1>', self.on_press)
+        c.bind('<B1-Motion>', self.on_drag)
+        c.bind('<ButtonRelease-1>', lambda e: setattr(self, 'grab', None))
+        c.bind('<Button-3>', self.on_menu)
+        c.bind('<MouseWheel>', lambda e: self.scroll(-3 if e.delta > 0 else 3))
+        c.bind('<Button-4>', lambda e: self.scroll(-3))
+        c.bind('<Button-5>', lambda e: self.scroll(3))
+        c.bind('<Motion>', self.on_motion)
+        c.bind('<Leave>', lambda e: self.on_motion(None))
+        c.bind('<Up>', lambda e: self.step(-1, e))
+        c.bind('<Down>', lambda e: self.step(1, e))
+        c.bind('<Control-a>', lambda e: self.select(v.inst for v in self.rows))
+        c.bind('<Escape>', lambda e: self.select(()))
+
+    # what is selected
+    def selection(self):
+        return sorted(self.chosen)
+
+    def select(self, insts, see=False):
+        """Selects these instances and no others."""
+        have = {v.inst for v in self.rows}
+        chosen = {i for i in insts if i in have}
+        if see and chosen:
+            self.see(min(chosen))
+        if chosen != self.chosen:
+            self.chosen = chosen
+            self.draw()
+            self.app.on_select()
+
+    def toggle(self, inst):
+        self.select(self.chosen ^ {inst})
+
+    # rows
+    def set(self, snaps, note=None):
+        """The vehicles as they are now: called with every tick."""
+        self.rows, self.note = snaps, note
+        have = {v.inst for v in snaps}
+        if not self.chosen <= have:             # a selected vehicle is gone
+            self.chosen &= have
+            self.app.on_select()
+        self.draw()
+
+    def metrics(self):
+        """(one line?, a row's height, the step from one row to the next), for the width there is."""
+        s = self.s
+        one = self.canvas.winfo_width() >= 590 * s
+        height = int((30 if one else 50) * s)
+        return one, height, height + int(3 * s)
+
+    def scroll(self, rows=0, to=None):
+        _, _, step = self.metrics()
+        most = max(0, len(self.rows) * step - self.canvas.winfo_height())
+        top = min(most, max(0, self.top + rows * step if to is None else to))
+        if top != self.top:
+            self.top = top
+            self.draw()
+
+    def see(self, inst):
+        _, height, step = self.metrics()
+        n = next((n for n, v in enumerate(self.rows) if v.inst == inst), None)
+        if n is not None:
+            if n * step < self.top:
+                self.scroll(to=n * step)
+            elif n * step + height > self.top + self.canvas.winfo_height():
+                self.scroll(to=n * step + height - self.canvas.winfo_height())
+
+    def row_at(self, y):
+        _, height, step = self.metrics()
+        n = int((y + self.top) // step)
+        return self.rows[n] if 0 <= n < len(self.rows) and (y + self.top) % step < height else None
+
+    # mouse and keys
+    def on_press(self, e):
+        c = self.canvas
+        c.focus_set()
+        _, _, step = self.metrics()
+        if len(self.rows) * step > c.winfo_height() and e.x >= c.winfo_width() - 12 * self.s:
+            self.grab = e.y            # the scroll bar
+            return self.on_drag(e)
+        v = self.row_at(e.y)
+        if v is None:
+            return
+        if e.state & 0x1 and self.anchor is not None:        # Shift: everything from the anchor to here
+            insts = [r.inst for r in self.rows]
+            if self.anchor in insts:
+                a, b = sorted((insts.index(self.anchor), insts.index(v.inst)))
+                return self.select(insts[a:b + 1])
+        self.anchor = v.inst
+        if e.state & 0x4:
+            self.toggle(v.inst)
+        else:
+            self.select((v.inst,))
+
+    def on_drag(self, e):
+        if self.grab is None:
+            return
+        _, _, step = self.metrics()
+        h = self.canvas.winfo_height()
+        self.scroll(to=int((len(self.rows) * step) * e.y / max(1, h) - h / 2))
+
+    def on_menu(self, e):
+        v = self.row_at(e.y)
+        if v is not None:
+            if v.inst not in self.chosen:
+                self.select((v.inst,))
+            self.app.popup_menu(e)
+
+    def on_motion(self, e):
+        v = self.row_at(e.y) if e is not None else None
+        over = v.inst if v is not None else None
+        if over != self.over:
+            self.over = over
+            self.draw()
+
+    def step(self, by, e=None):
+        if not self.rows:
+            return
+        insts = [v.inst for v in self.rows]
+        at = insts.index(self.anchor) if self.anchor in insts else (-1 if by > 0 else len(insts))
+        at = min(len(insts) - 1, max(0, at + by))
+        self.anchor = insts[at]
+        self.select((insts[at],), see=True)
+
+    # drawing
+    def draw(self):
+        c, s, th = self.canvas, self.s, self.th
+        c.delete('all')
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 20:
+            return
+        if not self.rows:
+            head, line = self.note or ('No vehicles are running', 'Choose a vehicle and its home above, then Start.')
+            c.create_text(w / 2, h / 2 - 9 * s, text=head, font=th.strong, fill=DIM)
+            c.create_text(w / 2, h / 2 + 10 * s, text=line, font=th.small, fill=FAINT, width=w - 20 * s, justify='center')
+            return
+        one, height, step = self.metrics()
+        total = len(self.rows) * step
+        self.top = min(self.top, max(0, total - h))
+        bar = int(8 * s) if total > h else 0
+        right = w - bar
+        first = self.top // step
+        for n in range(first, min(len(self.rows), first + h // step + 2)):
+            self.strip(self.rows[n], n * step - self.top, right, height, one)
+        if bar:
+            a, b = self.top / total * h, (self.top + h) / total * h
+            c.create_rectangle(w - bar + 2 * s, a + 1, w - 1, b - 1, fill=EDGE if self.grab is not None else LINE,
+                               outline='')
+
+    def strip(self, v, y, w, height, one):
+        c, s, th = self.canvas, self.s, self.th
+        picked = v.inst in self.chosen
+        fill = SELECT_BG if picked else ui.mix(WELL, FIELD, 0.75 if v.inst == self.over else 0.4)
+        c.create_rectangle(0, y, w, y + height, fill=fill, outline=SELECT if picked else '', width=1)
+        c.create_rectangle(0, y, 5 * s, y + height, fill=v.color, outline='')
+        y1 = y + (height / 2 if one else 15 * s)             # the first line's middle
+        x = 15 * s
+        c.create_text(x, y1, text=str(v.inst), anchor='w', font=th.big, fill=TEXT)
+        x += max(th.big.measure('00'), th.big.measure(str(v.inst))) + 9 * s
+        c.create_text(x, y1 + s, text=v.type, anchor='w', font=th.font, fill=TEXT)
+        x += th.font.measure(v.type) + 8 * s
+        quiet = DIM if picked else FAINT
+        c.create_text(x, y1 + s, text='sysid %d' % v.sysid, anchor='w', font=th.small, fill=quiet)
+        x += th.small.measure('sysid 000') + 10 * s
+
+        # how high, how fast, how much battery, what GPS: under the first line, or after it. The columns are as wide
+        # as their usual figures; the GPS ends where the strip does, and the voltage goes if there is no room for it.
+        gps = GPS_FIX[v.fix] if v.fix < len(GPS_FIX) else str(v.fix)
+        sats = '%d sats' % v.sats if v.fix > 1 else ''
+        num, sml = th.figure.measure, th.figure_small.measure
+        y2, last = y1 if one else y + 36 * s, w - 10 * s
+        widths = [num('888.8') + sml('m') + 14 * s, num('88.8') + sml('m/s') + 14 * s,
+                  31 * s + num('100%') + sml('88.8 V') + 16 * s]
+        gps_wide = num('RTK') + sml('88 sats') + 4 * s
+        if one:
+            mx = last - gps_wide - sum(widths)
+        else:
+            mx = 15 * s
+            spare = (last - gps_wide - mx - sum(widths)) / 3.0            # spread over the strip's width
+            widths = [wd + max(0, min(spare, 30 * s)) for wd in widths]
+        end = (mx - 10 * s) if one else last                 # where the first line's own things end
+
+        # armed or not, and the mode: at the end of the first line
+        if v.armed:
+            pw = th.small.measure('ARMED') + 14 * s
+            c.create_rectangle(end - pw, y1 - 9 * s, end, y1 + 9 * s, fill=ui.mix(WELL, CAUTION, 0.2), outline=CAUTION)
+            c.create_text(end - pw / 2, y1, text='ARMED', font=th.small, fill=CAUTION)
+        else:
+            pw = th.small.measure('disarmed')
+            c.create_text(end, y1, text='disarmed', anchor='e', font=th.small, fill=quiet)
+        end -= pw + 9 * s
+        if end - x > th.strong.measure(v.mode or '-'):
+            c.create_text(end, y1, text=v.mode or '-', anchor='e', font=th.strong, fill=TEXT)
+
+        right = last
+        if sats:
+            c.create_text(right, y2 + s, text=sats, anchor='e', font=th.figure_small, fill=DIM)
+            right -= sml(sats) + 4 * s
+        c.create_text(right, y2, text=gps, anchor='e', font=th.figure, fill=CAUTION if v.fix < 3 else TEXT)
+        right -= num(gps) + 8 * s                            # the other readings end before this
+        for value, unit, wd in ((fmt(v.alt), 'm', widths[0]), (fmt(v.gs), 'm/s', widths[1])):
+            c.create_text(mx, y2, text=value, anchor='w', font=th.figure, fill=TEXT)
+            c.create_text(mx + num(value) + 4 * s, y2 + s, text=unit, anchor='w', font=th.figure_small, fill=DIM)
+            mx += max(wd, num(value) + sml(unit) + 12 * s)
+        if v.batt is not None and mx + 31 * s + num('%d%%' % v.batt) <= right:       # a gauge, and the charge
+            colour = GO if v.batt > 50 else CAUTION if v.batt > 20 else STOP
+            c.create_rectangle(mx, y2 - 4 * s, mx + 26 * s, y2 + 4 * s, outline=EDGE, fill=WELL)
+            c.create_rectangle(mx + 1, y2 - 4 * s + 1, mx + 1 + (26 * s - 2) * max(0, min(100, v.batt)) / 100.0,
+                               y2 + 4 * s - 1, outline='', fill=colour)
+            c.create_text(mx + 31 * s, y2, text='%d%%' % v.batt, anchor='w', font=th.figure, fill=TEXT)
+            mx += 31 * s + num('100%') + 6 * s
+        if v.volt is not None and mx + sml('%.1f V' % v.volt) <= right:
+            c.create_text(mx, y2, text='%.1f V' % v.volt, anchor='w', font=th.figure_small, fill=DIM)
 
 # --------------------------------------------------------------------------------------------- app
 
 
-def apply_dark_theme(root, scale):
-    style = ttk.Style(root)
-    style.theme_use('clam')   # the native Windows/macOS themes ignore most colour settings
-    style.configure('.', background=BG, foreground=FG, fieldbackground=FIELD, bordercolor=BORDER,
-                    lightcolor=BORDER, darkcolor=BORDER, troughcolor=PANEL, selectbackground=ACCENT,
-                    selectforeground='#ffffff', insertcolor=FG, arrowcolor=FG, focuscolor=BG)
-    style.map('.', foreground=[('disabled', DIM)])
-    style.configure('Dim.TLabel', foreground=DIM)
-    style.configure('TButton', background=FIELD, padding=(10, 3))
-    style.map('TButton', background=[('disabled', PANEL), ('pressed', BORDER), ('active', HOVER)])
-    style.configure('Accent.TButton', background=ACCENT, foreground='#ffffff', bordercolor=ACCENT)
-    style.map('Accent.TButton', background=[('pressed', ACCENT), ('active', ACCENT_HI)])
-    style.configure('Danger.TButton', background=DANGER, foreground='#ffffff', bordercolor=DANGER)
-    style.map('Danger.TButton', background=[('disabled', PANEL), ('pressed', DANGER), ('active', DANGER_HI)],
-              bordercolor=[('disabled', BORDER)], foreground=[('disabled', DIM)])
-    style.configure('TCheckbutton', indicatorbackground=FIELD, indicatorforeground='#ffffff',
-                    indicatorsize=int(13 * scale))
-    style.map('TCheckbutton', background=[('active', BG)], indicatorbackground=[('selected', ACCENT)])
-    for w in ('TCombobox', 'TSpinbox', 'TEntry'):
-        style.configure(w, fieldbackground=FIELD, background=FIELD, foreground=FG, arrowcolor=FG,
-                        arrowsize=int(12 * scale))
-        style.map(w, fieldbackground=[('readonly', FIELD), ('disabled', PANEL)], background=[('active', HOVER)],
-                  selectbackground=[('readonly', FIELD)], selectforeground=[('readonly', FG)])
-    for opt, val in (('background', FIELD), ('foreground', FG), ('selectBackground', ACCENT),
-                     ('selectForeground', '#ffffff'), ('borderWidth', 0)):
-        root.option_add('*TCombobox*Listbox.' + opt, val)
-    style.configure('Treeview', background=PANEL, fieldbackground=PANEL, foreground=FG, borderwidth=0,
-                    rowheight=int(22 * scale))
-    style.map('Treeview', background=[('selected', ACCENT)], foreground=[('selected', '#ffffff')])
-    style.configure('Treeview.Heading', background=FIELD, foreground=DIM, relief='flat', padding=(4, 2))
-    style.map('Treeview.Heading', background=[('active', HOVER)])
-    style.configure('TLabelframe', background=BG)
-    style.configure('TLabelframe.Label', background=BG, foreground=DIM)
-    style.configure('TNotebook', background=BG, tabmargins=(0, 0, 0, 0))
-    style.configure('TNotebook.Tab', background=PANEL, foreground=DIM, padding=(12, 4))
-    style.map('TNotebook.Tab', background=[('selected', FIELD)], foreground=[('selected', FG)])
-    style.configure('TScrollbar', background=FIELD, troughcolor=PANEL, bordercolor=PANEL, arrowcolor=DIM,
-                    arrowsize=int(12 * scale))
-    style.map('TScrollbar', background=[('active', HOVER)])
-    style.configure('TScale', background=ACCENT, troughcolor=FIELD, bordercolor=BORDER, lightcolor=ACCENT,
-                    darkcolor=ACCENT, sliderlength=int(16 * scale))
-    style.map('TScale', background=[('disabled', BORDER), ('active', ACCENT_HI)],
-              lightcolor=[('disabled', BORDER)], darkcolor=[('disabled', BORDER)])
-    style.configure('Sash', sashthickness=int(6 * scale), background=BG)
-    root.configure(background=BG)
-
-
 def dark_title_bar(root):
-    """Windows 10 20H1+ / 11: dark window frame to match."""
+    """Windows 10 20H1+ / 11: a dark window frame; on Windows 11 in the panel's own grey, whether the window is in
+    front or not and whatever accent colour is set, so the title bar and the window are one piece."""
     try:
         import ctypes
         root.update_idletasks()
@@ -1318,6 +1631,9 @@ def dark_title_bar(root):
         for attr in (20, 19):   # DWMWA_USE_IMMERSIVE_DARK_MODE, and its pre-20H1 number
             if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(on), ctypes.sizeof(on)) == 0:
                 break
+        for attr, colour in ((35, PANEL), (34, LINE), (36, TEXT)):    # DWMWA_CAPTION_COLOR, _BORDER_, _TEXT_: 0x00BBGGRR
+            value = ctypes.c_uint32(int(colour[5:7] + colour[3:5] + colour[1:3], 16))
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(value), ctypes.sizeof(value))
     except Exception:
         pass
 
@@ -1337,23 +1653,26 @@ class App:
         self.fresh = None     # Instance / TCP fields as they were before this round of launches
         self.selected = set()
         self.last = {}
-        self.swatches = {}
         self.wind = Wind()
         self.wind_t = time.time()
         self.feed = None          # sitl_video.Feed while the camera is on
         self.cam_inst = None      # the vehicle it is on
         self.cam_photo = None
+        self.last_msg = ('', '')  # the newest message and its kind, for the Log's heading when it is folded
         atexit.register(self.stop_launches, True)
 
         root.title('ArduPilot SITL')
         self.set_icon()
+        self.theme = ui.Theme(root, self.scale)
+        s = self.scale
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        root.geometry('%dx%d' % (min(sw - 80, 1440 * self.scale), min(sh - 120, 880 * self.scale)))
-        apply_dark_theme(root, self.scale)
+        root.geometry('%dx%d' % (min(sw - 80, 1440 * s), min(sh - 120, 880 * s)))
+        root.minsize(int(min(sw, 700 * s)), int(min(sh - 80, 520 * s)))
         if IS_WIN:
             dark_title_bar(root)
         self._build()
         root.protocol('WM_DELETE_WINDOW', self.on_close)
+        self.on_select()
         self.tick()
 
     def set_icon(self):
@@ -1369,202 +1688,378 @@ class App:
 
     # layout
     def _build(self):
-        root, s = self.root, self.scale
-        top = ttk.Frame(root, padding=(8, 8, 8, 4))
-        top.pack(fill='x')
-        ports = ttk.Frame(root, padding=(8, 0, 8, 4))
-        ports.pack(fill='x')
+        """Three parts. Along the top, what to start and where: a row that wraps. Under it the map, which keeps
+        all the room it can, and the panel: the vehicles and what to tell them, then the wind, the camera and
+        the log, each of which folds down to its heading. The panel stands beside the map in a wide window and
+        lies under it in a tall or narrow one."""
+        root, s, th = self.root, self.scale, self.theme
+        px = th.px
 
-        def field(label, widget, pad=12, parent=top):
-            ttk.Label(parent, text=label, style='Dim.TLabel').pack(side='left', padx=(pad, 4))
-            widget.pack(side='left')
+        def tip(widget, text):
+            ui.Tooltip(widget, text, th)
             return widget
+
+        # ---- what to start, and where
+        top = ttk.Frame(root, padding=(px(12), px(9), px(12), px(9)))
+        top.pack(fill='x')
+        launch = self.launch = ui.Flow(top, gap=px(12), rowgap=px(8))
+        launch.pack(fill='x')
+
+        def labeled(flow, label, make, unit=None, help=None, **how):
+            item = flow.add(ui.Labeled(flow, label, make, unit, gap=px(6)), **how)
+            if help:
+                tip(item.label, help)
+                tip(item.control, help)
+            return item.control
         self.v_vehicle = tk.StringVar(value='plane')
-        field('Vehicle', ttk.Combobox(top, textvariable=self.v_vehicle, values=('copter', 'plane'),
-                                      state='readonly', width=7), 0).bind('<<ComboboxSelected>>', self.on_vehicle)
+        launch.add(ui.Segmented(launch, self.v_vehicle, (('plane', 'Plane'), ('copter', 'Copter')), self.on_vehicle, s))
         self.v_model = tk.StringVar(value=MODELS['plane'][0])
-        self.model_cb = field('Model', ttk.Combobox(top, textvariable=self.v_model, values=MODELS['plane'], width=10))
+        self.model_cb = labeled(launch, 'Model', lambda f: ttk.Combobox(
+            f, textvariable=self.v_model, values=MODELS['plane'], width=10),
+            help='The airframe SITL flies. Others than those listed can be typed in.')
         self.v_home = tk.StringVar(value=DEFAULT_HOME)
-        home = field('Home', ttk.Combobox(top, textvariable=self.v_home, values=read_locations(), width=26))
+        home = labeled(launch, 'Home', lambda f: ttk.Combobox(
+            f, textvariable=self.v_home, values=read_locations(), width=22), grow=1, most=px(380),
+            help='Where the vehicles start: a place from the list, or lat,lon,alt,heading typed in and entered. '
+                 'While no vehicle is running the map shows the place you pick.')
         home.bind('<<ComboboxSelected>>', self.on_home)
         home.bind('<Return>', self.on_home)
         self.v_swarm = tk.StringVar(value='1')
-        field('Swarm', ttk.Spinbox(top, from_=1, to=MAX_INSTANCES, textvariable=self.v_swarm, width=4))
-        self.v_spacing = tk.StringVar(value='10')
-        field('Spacing m', ttk.Spinbox(top, from_=1, to=1000, textvariable=self.v_spacing, width=5))
-        self.v_speedup = tk.StringVar(value='1')
-        field('Speedup', ttk.Spinbox(top, from_=1, to=100, textvariable=self.v_speedup, width=4))
-        self.v_inst = tk.StringVar(value='0')
-        field('Instance', ttk.Spinbox(top, from_=0, to=MAX_INSTANCES - 1, textvariable=self.v_inst, width=4))
-        self.v_wipe, self.v_log = tk.BooleanVar(), tk.BooleanVar()
-        ttk.Checkbutton(top, text='Wipe', variable=self.v_wipe).pack(side='left', padx=(14, 0))
-        ttk.Checkbutton(top, text='Log', variable=self.v_log).pack(side='left', padx=(10, 0))
-        self.stop_btn = ttk.Button(top, text='Stop all', style='Danger.TButton', command=self.stop_all)
-        self.stop_btn.pack(side='right')
-        self.start_btn = ttk.Button(top, text='Start', style='Accent.TButton', command=self.start)
-        self.start_btn.pack(side='right', padx=(0, 6))
+        labeled(launch, 'Count', lambda f: ttk.Spinbox(f, from_=1, to=MAX_INSTANCES, textvariable=self.v_swarm, width=4),
+                help='How many to start at once: a swarm, lined up ahead of Home.')
+        self.options_open = False
+        self.options_btn = launch.add(ttk.Button(launch, text='Options', style='Ghost.TButton', compound='right',
+                                                 image=th.chevron(DIM, 'down'), command=self.toggle_options))
+        self.start_btn = launch.add(ttk.Button(launch, text='Start', style='Go.TButton', command=self.start), right=True)
+        self.stop_btn = launch.add(ttk.Button(launch, text='Stop all', style='Stop.TButton', command=self.stop_all),
+                                   right=True)
+        tip(self.stop_btn, 'Ends every SITL on this computer, whoever started it, so the next Start finds every '
+                           'instance and port free.')
 
+        # the rest of what a launch can be told: shown by Options, on rows of their own
+        how = {'shown': False}
+        self.v_spacing = tk.StringVar(value='10')
+        labeled(launch, 'Spacing', lambda f: ttk.Spinbox(f, from_=1, to=1000, textvariable=self.v_spacing, width=5), 'm',
+                help='Metres between the vehicles of a swarm.', br=True, **how)
+        self.v_speedup = tk.StringVar(value='1')
+        labeled(launch, 'Speedup', lambda f: ttk.Spinbox(f, from_=1, to=100, textvariable=self.v_speedup, width=4), 'x',
+                help='How many times faster than real time the simulation runs.', **how)
+        self.v_inst = tk.StringVar(value='0')
+        labeled(launch, 'Instance', lambda f: ttk.Spinbox(f, from_=0, to=MAX_INSTANCES - 1, textvariable=self.v_inst,
+                                                          width=4),
+                help='The number of the first vehicle started. It sets the vehicle\'s ports and its run folder, and '
+                     'moves on by itself after each Start.', **how)
         # Where a GCS reaches the vehicles started here (the GUI itself uses SERIAL2, 5763+10N).
         self.v_tcp = tk.StringVar(value='auto')
-        field('GCS TCP port', ttk.Combobox(ports, textvariable=self.v_tcp, values=('auto', '5760', '5800', '6000'),
-                                           width=7), 0, ports)
-        ttk.Label(ports, text='first vehicle, +10 per swarm vehicle; auto = 5760 + 10 x instance',
-                  style='Dim.TLabel').pack(side='left', padx=(6, 0))
+        labeled(launch, 'GCS TCP port', lambda f: ttk.Combobox(f, textvariable=self.v_tcp, width=7,
+                                                               values=('auto', '5760', '5800', '6000')),
+                help='The TCP port a ground station connects to: the first vehicle\'s, with 10 more for each further '
+                     'one of a swarm. auto = 5760 + 10 x instance.', **how)
         self.v_udp = tk.StringVar(value='auto')
-        field('UDP out', ttk.Combobox(ports, textvariable=self.v_udp, width=18, values=(
-            'auto', 'off', '127.0.0.1:14550', '127.0.0.1:14551', '127.0.0.1:14560')), 28, ports)
-        ttk.Label(ports, text='host:port, or off; auto = 127.0.0.1:14550 (+10 x instance if alone)',
-                  style='Dim.TLabel').pack(side='left', padx=(6, 0))
+        labeled(launch, 'UDP out', lambda f: ttk.Combobox(f, textvariable=self.v_udp, width=17, values=(
+            'auto', 'off', '127.0.0.1:14550', '127.0.0.1:14551', '127.0.0.1:14560')),
+            help='Where the vehicles send MAVLink over UDP: host:port, or off. auto = 127.0.0.1:14550 '
+                 '(+10 x instance for a vehicle started alone).', **how)
+        self.v_wipe, self.v_log = tk.BooleanVar(), tk.BooleanVar()
+        tip(launch.add(ttk.Checkbutton(launch, text='Reset parameters', variable=self.v_wipe), **how),
+            'Starts with the default parameters, wiping the ones the instance saved (-Wipe).')
+        tip(launch.add(ttk.Checkbutton(launch, text='Write logs', variable=self.v_log), **how),
+            'Writes dataflash logs (.BIN) to the run folder. Off by default: they grow by tens of MB a flight.')
+        self.option_items = [it['w'] for it in launch.items if not it['shown']]
 
-        self.status = ttk.Label(root, padding=(10, 4), style='Dim.TLabel')
-        self.status.pack(side='bottom', fill='x')
-        self.paned = ttk.PanedWindow(root, orient='horizontal')
-        self.paned.pack(fill='both', expand=True)
-        self.map = MapView(self.paned, self)
-        self.paned.add(self.map.frame, weight=3)
-        side = ttk.Frame(self.paned, padding=(8, 4, 8, 0))
-        self.paned.add(side, weight=1)
-        self.root.after(150, lambda: self.paned.sashpos(0, max(300, self.root.winfo_width() - int(640 * s))))
+        # ---- the map, and the panel beside or under it
+        self.split = ui.Split(root, s, self.plan)
+        self.split.pack(fill='both', expand=True)
+        self.map = MapView(self.split, self)
+        panel = self.panel = ttk.Frame(self.split)
+        self.col_a, self.col_b = ttk.Frame(panel), ttk.Frame(panel)
+        self.col_rule = tk.Frame(panel, background=LINE, width=1)
+        self.two_cols, self._fit_job, self._touch, self._opened = None, None, 3, None
 
-        vf = ttk.LabelFrame(side, text=' Vehicles ', padding=6)
-        vf.pack(fill='x')
-        cols = ('sys', 'type', 'mode', 'armed', 'alt', 'gs', 'batt', 'gps')
-        tf = ttk.Frame(vf)
-        tf.pack(fill='x')
-        self.tree = ttk.Treeview(tf, columns=cols, selectmode='extended', height=6)
-        for col, text, width, anchor in (('#0', 'Inst', 58, 'w'), ('sys', 'Sysid', 50, 'center'),
-                                         ('type', 'Type', 52, 'w'), ('mode', 'Mode', 96, 'w'),
-                                         ('armed', 'Armed', 60, 'w'), ('alt', 'Alt m', 54, 'e'),
-                                         ('gs', 'GS m/s', 58, 'e'), ('batt', 'Battery', 96, 'w'),
-                                         ('gps', 'GPS', 64, 'w')):
-            self.tree.heading(col, text=text, anchor=anchor)
-            self.tree.column(col, width=int(width * s), anchor=anchor, stretch=col == 'gps')
-        sb = ttk.Scrollbar(tf, orient='vertical', command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side='left', fill='both', expand=True)
-        sb.pack(side='right', fill='y')
-        self.tree.bind('<<TreeviewSelect>>', self.on_select)
-        self.tree.bind('<Button-3>', self.on_tree_menu)
-        row = ttk.Frame(vf)
-        row.pack(fill='x', pady=(6, 0))
-        ttk.Button(row, text='Select all', command=lambda: self.tree.selection_set(self.tree.get_children())
-                   ).pack(side='left')
-        ttk.Label(row, text='Ctrl/Shift-click for several, or click vehicles on the map; right-click for more',
-                  style='Dim.TLabel').pack(side='left', padx=10)
-        self.menu = tk.Menu(self.root, tearoff=0, background=PANEL, foreground=FG, activebackground=ACCENT,
-                            activeforeground='#ffffff', borderwidth=1)
+        # the vehicles
+        head = ttk.Frame(self.col_a, padding=(px(14), px(8), px(8), px(4)))
+        head.pack(fill='x')
+        ttk.Label(head, text='Vehicles', style='Title.TLabel').pack(side='left')
+        self.select_all_btn = ttk.Button(head, text='Select all', style='Ghost.TButton',
+                                         command=lambda: self.roster.select(v.inst for v in self.roster.rows))
+        self.select_all_btn.pack(side='right')
+        self.count_label = ttk.Label(head, style='Dim.TLabel')        # after the button: it is this that gives way
+        self.count_label.pack(side='left', fill='x', expand=True, padx=(px(8), px(6)))
+        tip(self.count_label, 'How many vehicles are running, and how many launches this window started: closing the '
+                              'window stops those, and only those.')
+        self.menu = ui.menu(root, th)
         self.menu.add_command(label='Stop vehicle', command=self.cmd_stop_vehicle)
 
-        cf = ttk.LabelFrame(side, text=' Command selected vehicles ', padding=6)
-        cf.pack(fill='x', pady=(8, 0))
-        r1 = ttk.Frame(cf)
-        r1.pack(fill='x')
+        # ... and what to tell the selected ones. (Packed before the list, so that when the panel is short it is
+        # the list that gives way, down to one strip, and not these that are cut off.)
+        cmd = ttk.Frame(self.col_a, padding=(px(14), px(8), px(12), px(12)))
+        cmd.pack(side='bottom', fill='x')
+        self.roster = Roster(self.col_a, self)
+        self.roster.frame.pack(fill='both', expand=True, padx=px(12))
+        whom = ttk.Frame(cmd)
+        whom.pack(fill='x', pady=(0, px(7)))
+        stop = ttk.Button(whom, text='Stop vehicle', style='Stop.TButton', command=self.cmd_stop_vehicle)
+        stop.pack(side='right')
+        tip(stop, 'Ends the selected vehicles\' SITL, leaving the rest of their swarm flying.')
+        self.sel_label = ttk.Label(whom, style='Dim.TLabel')
+        self.sel_label.pack(side='left', fill='x', expand=True)
+        orders = self.orders = ui.Flow(cmd, gap=px(10), rowgap=px(7))
+        orders.pack(fill='x')
+        mode = ttk.Frame(orders)
         self.v_mode = tk.StringVar(value='GUIDED')
-        self.mode_cb = ttk.Combobox(r1, textvariable=self.v_mode, values=COPTER_MENU, state='readonly', width=12)
+        self.mode_cb = ttk.Combobox(mode, textvariable=self.v_mode, values=COPTER_MENU, state='readonly', width=10)
         self.mode_cb.pack(side='left')
-        ttk.Button(r1, text='Set mode', command=self.cmd_mode).pack(side='left', padx=(6, 0))
-        ttk.Button(r1, text='Arm', command=lambda: self.cmd_arm(True)).pack(side='left', padx=(16, 6))
-        ttk.Button(r1, text='Disarm', command=lambda: self.cmd_arm(False)).pack(side='left')
-        ttk.Button(r1, text='Stop vehicle', style='Danger.TButton', command=self.cmd_stop_vehicle).pack(side='right')
-        r2 = ttk.Frame(cf)
-        r2.pack(fill='x', pady=(8, 0))
-        ttk.Button(r2, text='Takeoff', command=self.cmd_takeoff).pack(side='left')
-        ttk.Label(r2, text='to', style='Dim.TLabel').pack(side='left', padx=6)
+        set_mode = ttk.Button(mode, text='Set mode', command=self.cmd_mode)
+        set_mode.pack(side='left', padx=(px(6), 0))
+        orders.add(mode)
+        tip(self.mode_cb, 'Only modes that fly without sticks are offered: SITL\'s throttle stick rests at minimum.')
+        arming = ttk.Frame(orders)
+        arm = ttk.Button(arming, text='Arm', command=lambda: self.cmd_arm(True))
+        arm.pack(side='left')
+        disarm = ttk.Button(arming, text='Disarm', command=lambda: self.cmd_arm(False))
+        disarm.pack(side='left', padx=(px(6), 0))
+        orders.add(arming)
+        take = ttk.Frame(orders)
+        takeoff = ttk.Button(take, text='Take off to', command=self.cmd_takeoff)
+        takeoff.pack(side='left')
         self.v_alt = tk.StringVar(value='20')
-        ttk.Spinbox(r2, from_=1, to=1000, textvariable=self.v_alt, width=5).pack(side='left')
-        ttk.Label(r2, text='m     copter: GUIDED + arm + takeoff,  plane: TAKEOFF mode + arm',
-                  style='Dim.TLabel').pack(side='left', padx=6)
+        alt = ttk.Spinbox(take, from_=1, to=1000, textvariable=self.v_alt, width=5)
+        alt.pack(side='left', padx=(px(6), px(4)))
+        ttk.Label(take, text='m', style='Dim.TLabel').pack(side='left')
+        orders.add(take)
+        tip(takeoff, 'Copter: GUIDED, arm, take off. Plane: TAKEOFF mode and arm, climbing to this height.')
+        self.order_widgets = (self.mode_cb, set_mode, arm, disarm, stop, takeoff, alt)
 
-        wf = ttk.LabelFrame(side, text=' Wind (all vehicles) ', padding=6)
-        wf.pack(fill='x', pady=(8, 0))
-        w1 = ttk.Frame(wf)
-        w1.pack(fill='x')
+        # ---- wind
+        sec = self.wind_sec = ui.Section(self.col_b, th, 'Wind', on_toggle=self.section_toggled)
+        wf = ui.Flow(sec.body, gap=px(8), rowgap=px(8))
+        wf.pack(fill='x')
         self.v_wdir, self.v_wspd, self.v_wturb = tk.StringVar(value='0'), tk.StringVar(value='0'), tk.StringVar(value='0')
-        for label, var, hi, inc, unit, width in (('From', self.v_wdir, 359, 15, '°', 5),
-                                                 ('Speed', self.v_wspd, 40, 0.5, 'm/s', 5),
-                                                 ('Turbulence', self.v_wturb, 10, 0.5, 'm/s', 4)):
-            ttk.Label(w1, text=label, style='Dim.TLabel').pack(side='left', padx=(0 if label == 'From' else 14, 4))
-            ttk.Spinbox(w1, from_=0, to=hi, increment=inc, textvariable=var, width=width,
-                        wrap=label == 'From').pack(side='left')
-            ttk.Label(w1, text=unit, style='Dim.TLabel').pack(side='left', padx=(3, 0))
-        w2 = ttk.Frame(wf)
-        w2.pack(fill='x', pady=(8, 0))
+        for label, var, hi, inc, unit, width, text in (
+                ('From', self.v_wdir, 359, 15, '\u00b0', 3, 'Where the wind blows from, in degrees. SITL builds the '
+                 'wind up from nothing at the ground to full speed at 60 m.'),
+                ('Speed', self.v_wspd, 40, 0.5, 'm/s', 4, None),
+                ('Turbulence', self.v_wturb, 10, 0.5, 'm/s', 4, 'SITL\'s own fast turbulence, on top of the wind.')):
+            entry = labeled(wf, label, lambda f, var=var, hi=hi, inc=inc, width=width, label=label: ttk.Spinbox(
+                f, from_=0, to=hi, increment=inc, textvariable=var, width=width, wrap=label == 'From'), unit, help=text)
+            entry.bind('<Return>', lambda e: self.apply_wind())
+        wb = ui.Flow(sec.body, gap=px(8), rowgap=px(8))
+        wb.pack(fill='x', pady=(px(10), 0))
         self.v_vary = tk.BooleanVar()
-        ttk.Checkbutton(w2, text='Vary like real wind (shifts and gusts)', variable=self.v_vary,
-                        command=self.apply_wind).pack(side='left')
-        ttk.Button(w2, text='Calm', command=self.calm_wind).pack(side='right')
-        ttk.Button(w2, text='Random', command=self.random_wind).pack(side='right', padx=6)
-        ttk.Button(w2, text='Apply', command=self.apply_wind).pack(side='right')
-        ttk.Label(wf, text='From = where the wind blows from.  SITL builds wind up to full speed at 60 m.',
-                  style='Dim.TLabel').pack(anchor='w', pady=(6, 0))
+        tip(wb.add(ttk.Checkbutton(wb, text='Vary like real wind', variable=self.v_vary, command=self.apply_wind)),
+            'Shifts in direction, drifts in speed and gusts every half minute or so.')
+        wb.add(ttk.Button(wb, text='Apply', command=self.apply_wind), right=True)
+        wb.add(ttk.Button(wb, text='Random', command=self.random_wind), right=True)
+        wb.add(ttk.Button(wb, text='Calm', command=self.calm_wind), right=True)
+        tip(sec.button, 'The wind every vehicle flies in. Vehicles started later get the same.')
 
-        vd = ttk.LabelFrame(side, text=' Camera (video over RTSP) ', padding=6)
-        vd.pack(fill='x', pady=(8, 0))
-        c1 = ttk.Frame(vd)
-        c1.pack(fill='x')
-        self.cam_btn = ttk.Button(c1, text='Start camera', command=self.toggle_camera)
-        self.cam_btn.pack(side='left')
+        # ---- camera
+        sec = self.cam_sec = ui.Section(self.col_b, th, 'Camera', on_toggle=self.section_toggled)
+        cf = ui.Flow(sec.body, gap=px(10), rowgap=px(8))
+        cf.pack(fill='x')
+        self.cam_btn = cf.add(ttk.Button(cf, text='Start camera', style='Go.TButton', command=self.toggle_camera))
         self.v_cam_mode = tk.StringVar(value=CAMERA_MODES[1])
-        cb = ttk.Combobox(c1, textvariable=self.v_cam_mode, values=CAMERA_MODES, state='readonly', width=13)
-        cb.pack(side='left', padx=(8, 0))
-        cb.bind('<<ComboboxSelected>>', self.on_camera_mode)
-        ttk.Label(c1, text='FPS', style='Dim.TLabel').pack(side='left', padx=(12, 4))
+        cf.add(ui.Segmented(cf, self.v_cam_mode, [(m, m) for m in CAMERA_MODES], self.on_camera_mode, s))
         self.v_cam_fps = tk.StringVar(value='30')
-        cb = ttk.Combobox(c1, textvariable=self.v_cam_fps, values=CAMERA_FPS, state='readonly', width=3)
-        cb.pack(side='left')
-        cb.bind('<<ComboboxSelected>>', self.on_camera_fps)
-        ttk.Label(c1, text='Analog noise', style='Dim.TLabel').pack(side='left', padx=(14, 6))
-        self.v_noise = tk.DoubleVar(value=0.0)
-        self.noise_scale = ttk.Scale(c1, from_=0, to=100, variable=self.v_noise, command=self.on_noise)
-        self.noise_scale.pack(side='left', fill='x', expand=True)
-        self.noise_scale.state(['disabled'])
-        self.noise_label = ttk.Label(c1, text='0', width=4, anchor='e', style='Dim.TLabel')
-        self.noise_label.pack(side='left')
-        c2 = ttk.Frame(vd)
-        c2.pack(fill='x', pady=(8, 0))
-        ttk.Label(c2, text='Port', style='Dim.TLabel').pack(side='left', padx=(0, 4))
+        fps = labeled(cf, 'FPS', lambda f: ttk.Combobox(f, textvariable=self.v_cam_fps, values=CAMERA_FPS,
+                                                        state='readonly', width=3), br=True)
+        fps.bind('<<ComboboxSelected>>', self.on_camera_fps)
         self.v_cam_port = tk.StringVar(value=str(CAMERA_PORT))
-        self.cam_port = ttk.Entry(c2, textvariable=self.v_cam_port, width=6)
-        self.cam_port.pack(side='left')
+        self.cam_port = labeled(cf, 'Port', lambda f: ttk.Entry(f, textvariable=self.v_cam_port, width=6),
+                                help='The RTSP port the camera listens on. It can be changed while the camera is off.')
+        noise = self.noise_row = ttk.Frame(cf)          # only an analog picture has a signal to weaken
+        ttk.Label(noise, text='Analog noise', style='Dim.TLabel').pack(side='left', padx=(0, px(8)))
+        self.v_noise = tk.DoubleVar(value=0.0)
+        self.noise_label = ttk.Label(noise, text='0', width=3, anchor='e', style='Dim.TLabel')
+        self.noise_label.pack(side='right')
+        self.noise_scale = ttk.Scale(noise, from_=0, to=100, variable=self.v_noise, command=self.on_noise,
+                                     length=px(150))
+        self.noise_scale.pack(side='left', fill='x', expand=True)
+        cf.add(noise, grow=1, shown=False)
+        af = ui.Flow(sec.body, gap=px(8), rowgap=px(8))
+        af.pack(fill='x', pady=(px(10), 0))
         self.v_cam_url = tk.StringVar(value='rtsp://127.0.0.1:%d/video' % CAMERA_PORT)
-        ttk.Button(c2, text='Copy', command=self.copy_camera_url).pack(side='right')
-        ttk.Entry(c2, textvariable=self.v_cam_url, state='readonly').pack(side='left', fill='x', expand=True, padx=8)
-        self.cam_status = ttk.Label(vd, style='Dim.TLabel', text='The view from the nose of the selected vehicle '
-                                                                 '(or the first one), for a GCS or video player.')
-        self.cam_status.pack(anchor='w', pady=(6, 0))
+        url = af.add(ttk.Entry(af, textvariable=self.v_cam_url, state='readonly', width=24), grow=1)
+        tip(url, 'Give this address to a ground station\'s video settings or to a player. From another device, put '
+                 'this computer\'s address in place of 127.0.0.1.')
+        self.copy_btn = af.add(ttk.Button(af, text='Copy', command=self.copy_camera_url, width=6))
+        # A line for what the heading has no room to say; it goes when there is nothing to add.
+        self.cam_status = ttk.Label(sec.body, style='Small.TLabel', justify='left')
+        self.cam_status.bind('<Configure>', lambda e: self.cam_status.configure(wraplength=max(50, e.width - 2)))
+        self.camera_says('off', 'The view from the nose of the selected vehicle (or the first one), as RTSP video '
+                                'for a ground station or a player.')
 
-        self.notebook = ttk.Notebook(side)
-        self.notebook.pack(fill='both', expand=True, pady=(10, 0))
-        self.msgs = self._textbox('Messages', 'TkDefaultFont')
-        self.out = self._textbox('Launcher output', 'TkFixedFont')
+        # ---- log: what the vehicles say, and what the launcher prints
+        sec = self.log_sec = ui.Section(self.col_b, th, 'Log', on_toggle=self.section_toggled)
+        self.v_log_view = tk.StringVar(value='msgs')
+        ui.Segmented(sec.tools, self.v_log_view, (('msgs', 'Messages'), ('out', 'Launcher')), self.show_log, s).pack()
+        self.log_well = ttk.Frame(sec.body, style='Well.TFrame', padding=px(4))
+        self.log_well.pack(fill='both', expand=True)
+        self.msgs = self._textbox(th.font)
+        self.out = self._textbox(th.mono)
+        self.show_log()
 
-    def _textbox(self, title, font):
-        f = ttk.Frame(self.notebook)
-        t = tk.Text(f, height=10, wrap='word', font=font, state='disabled', relief='flat', borderwidth=0,
-                    highlightthickness=0, padx=8, pady=6, background=PANEL, foreground=FG, insertbackground=FG,
-                    selectbackground=ACCENT, selectforeground='#ffffff')
-        sb = ttk.Scrollbar(f, orient='vertical', command=t.yview)
-        t.configure(yscrollcommand=sb.set)
+        self.sections = [self.wind_sec, self.cam_sec, self.log_sec]
+        for n, sec in enumerate(self.sections):
+            sec.touched = n + 1          # which goes first when there is no room for all: the wind, then the camera
+            sec.pack(fill='both' if sec is self.log_sec else 'x', expand=sec is self.log_sec)
+        self.split.set(self.map.frame, panel)
+        panel.bind('<Configure>', self.arrange_panel)
+
+    def _textbox(self, font):
+        f = ttk.Frame(self.log_well, style='WellBg.TFrame')
+        t = tk.Text(f, height=4, width=20, wrap='word', font=font, state='disabled', relief='flat', borderwidth=0,
+                    highlightthickness=0, padx=self.theme.px(8), pady=self.theme.px(5), background=WELL, foreground=TEXT,
+                    insertbackground=TEXT, selectbackground=ui.mix(WELL, SELECT, 0.35), selectforeground='#ffffff')
+        t.follow = True          # stays at the newest line; not while scrolled up by hand
+
+        def look(_e=None):
+            t.follow = t.yview()[1] > 0.999
+
+        def drag(*args):
+            t.yview(*args)
+            look()
+        sb = ttk.Scrollbar(f, orient='vertical', command=drag)
+        for event in ('<MouseWheel>', '<Button-4>', '<Button-5>', '<B1-Motion>', '<KeyPress>'):
+            t.bind(event, lambda e: t.after_idle(look), add='+')
+        t.bind('<Configure>', lambda e: t.after_idle(lambda: t.follow and t.see('end')))
+
+        def scrolled(first, last):          # the bar shows only when there is more than fits
+            sb.set(first, last)
+            if float(first) <= 0.0 and float(last) >= 1.0:
+                sb.pack_forget()
+            elif not sb.winfo_ismapped():
+                sb.pack(side='right', fill='y', pady=self.theme.px(3), before=t)
+        t.configure(yscrollcommand=scrolled)
         t.pack(side='left', fill='both', expand=True)
-        sb.pack(side='right', fill='y')
         t.tag_configure('err', foreground=ERR)
         t.tag_configure('warn', foreground=WARN)
         t.tag_configure('dim', foreground=DIM)
-        self.notebook.add(f, text=title)
+        f.text = t
         return t
 
+    def show_log(self):
+        """Messages or the launcher's output: whichever the Log's switch says."""
+        chosen = self.msgs if self.v_log_view.get() == 'msgs' else self.out
+        for t in (self.msgs, self.out):
+            if t is chosen:
+                t.master.pack(fill='both', expand=True)
+            else:
+                t.master.pack_forget()
+
+    def camera_says(self, brief, more=''):
+        """The camera's state: a few words beside its heading, and a line in its section if there is more to say."""
+        self.cam_sec.say(brief)
+        if self.cam_status.cget('text') != more:
+            self.cam_status.configure(text=more)
+            if more:
+                self.cam_status.pack(fill='x', pady=(self.theme.px(9), 0))
+            else:
+                self.cam_status.pack_forget()
+            self.fit_later()
+
+    def toggle_options(self):
+        self.options_open = not self.options_open
+        for w in self.option_items:
+            self.launch.show(w, self.options_open)
+        self.options_btn.configure(image=self.theme.chevron(DIM, 'up' if self.options_open else 'down'))
+
+    # how the window's shape arranges it
+    def plan(self, w, h):
+        """For a map-and-panel area of w x h pixels: (the panel beside the map rather than under it, the panel's
+        size across or down, the least and the most it may be dragged to)."""
+        s = self.scale
+        if w >= 660 * s and w >= 1.15 * h:
+            if h < 660 * s and w >= 1500 * s:         # wide and low: room for the panel's two halves side by side
+                return True, 800 * s, 680 * s, max(680 * s, w - 320 * s)
+            return True, min(470 * s, max(350 * s, 0.31 * w)), 330 * s, max(330 * s, w - 260 * s)
+        # under the map, which keeps at least 230 px of height for its own controls
+        return False, min(max(310 * s, 0.46 * h), max(200 * s, h - 230 * s)), 200 * s, max(200 * s, h - 150 * s)
+
+    def arrange_panel(self, _e=None):
+        """The panel's two halves (the vehicles; wind, camera and log) side by side when it is wide enough for
+        both, else one above the other."""
+        panel = self.panel
+        two = panel.winfo_width() >= 680 * self.scale
+        if two != self.two_cols:
+            self.two_cols = two
+            for w in (self.col_a, self.col_b, self.col_rule):
+                w.grid_forget()
+            if two:
+                self.col_a.grid(row=0, column=0, sticky='nsew')
+                self.col_rule.grid(row=0, column=1, sticky='ns')
+                self.col_b.grid(row=0, column=2, sticky='nsew')
+            else:
+                self.col_a.grid(row=0, column=0, sticky='nsew')
+                self.col_b.grid(row=1, column=0, sticky='nsew')
+            panel.columnconfigure(0, weight=1, uniform='half' if two else '')
+            panel.columnconfigure(2, weight=1 if two else 0, uniform='half' if two else '')
+            panel.rowconfigure(0, weight=1, minsize=0)
+            panel.rowconfigure(1, weight=0, minsize=0)
+        self.fit_later(60)         # when the resize pauses: fitting repaints, and at every step of one that drags
+
+    def section_toggled(self, sec, by_user):
+        if by_user:
+            self._touch += 1
+            sec.touched = self._touch
+            self._opened = sec if sec.opened else None
+            self.fit_later()
+
+    def show_section(self, sec):
+        """Opens a section, as if its heading had been clicked."""
+        if not sec.opened:
+            sec.toggle()
+
+    def fit_later(self, wait=0):
+        """fit_panel, as soon as the window is idle, or once nothing has asked for it for wait milliseconds."""
+        if self._fit_job is not None:
+            self.root.after_cancel(self._fit_job)
+        self._fit_job = self.root.after(wait, self.fit_panel) if wait else self.root.after_idle(self.fit_panel)
+
+    def fit_panel(self):
+        """Makes the sections fit the panel: folds the ones there is no room for, those left alone longest first
+        (the one just opened by hand last of all), and opens them again when there is room."""
+        self._fit_job = None
+        keep, self._opened = self._opened, None
+        panel, secs = self.panel, self.sections
+        panel.update_idletasks()
+        height = panel.winfo_height()
+        if height <= 1 or self.two_cols is None:
+            return
+        fleet = self.col_a.winfo_reqheight()
+        room = height if self.two_cols else height - fleet
+
+        def need():
+            panel.update_idletasks()
+            return sum(sec.winfo_reqheight() for sec in secs)
+        for sec in sorted((x for x in secs if x.opened and x is not keep), key=lambda x: x.touched):
+            if need() <= room:
+                break
+            sec.set(False)
+        for sec in sorted((x for x in secs if x.auto and not x.opened), key=lambda x: -x.touched):
+            if need() + sec.body.winfo_reqheight() <= room:
+                sec.set(True)
+        self.log_sec.pack_configure(expand=self.log_sec.opened)
+        if not self.two_cols:
+            # One column: the vehicles and the log share what is over. When there isn't even room for the folded
+            # headings, the vehicles' list gives way, down to one strip.
+            least = fleet - int(self.roster.canvas.cget('height')) + self.roster.metrics()[1]
+            panel.rowconfigure(0, weight=3, minsize=max(1, min(least, height)))
+            panel.rowconfigure(1, weight=2 if self.log_sec.opened else 0,
+                               minsize=0 if self.log_sec.opened else min(need(), max(0, height - least)))
+
     def append(self, text, line, tag=''):
-        at_end = text.yview()[1] > 0.999
         text.configure(state='normal')
         text.insert('end', line + '\n', tag)
         if int(text.index('end-1c').split('.')[0]) > 4000:
             text.delete('1.0', '1001.0')
         text.configure(state='disabled')
-        if at_end:
+        if text.follow:
             text.see('end')
 
     def msg(self, line, tag=''):
         self.append(self.msgs, time.strftime('%H:%M:%S  ') + line, tag)
+        self.last_msg = (line, tag)
 
     # launching
     def on_vehicle(self, _e=None):
@@ -1745,18 +2240,17 @@ class App:
 
     # vehicles
     def select_vehicle(self, inst, toggle=False):
-        t = self.tree
+        """From the map: selects a vehicle (None: none), or with toggle adds it to or takes it from the selection."""
         if inst is None:
-            t.selection_remove(t.selection())
-        elif t.exists(str(inst)):
-            if toggle:
-                t.selection_toggle(str(inst))
-            else:
-                t.selection_set(str(inst))
-                t.see(str(inst))
+            self.roster.select(())
+        elif toggle:
+            self.roster.toggle(inst)
+        else:
+            self.roster.select((inst,), see=True)
 
-    def on_select(self, _e=None):
-        self.selected = {int(i) for i in self.tree.selection()}
+    def on_select(self):
+        """The selection changed: the commands are for it, so they say whom they go to and offer its modes."""
+        self.selected = set(self.roster.chosen)
         planes = {self.last[i].is_plane for i in self.selected if i in self.last}
         if planes == {True}:
             menu = PLANE_MENU
@@ -1767,12 +2261,24 @@ class App:
         self.mode_cb['values'] = menu
         if self.v_mode.get() not in menu:
             self.v_mode.set('GUIDED' if 'GUIDED' in menu else menu[0])
+        chosen = sorted(self.selected)
+        if not chosen:
+            text = 'Select a vehicle to command it'
+        elif len(chosen) <= 4:
+            text = 'To ' + ', '.join('#%d' % i for i in chosen)
+        else:
+            text = 'To %d vehicles: %s ...' % (len(chosen), ', '.join('#%d' % i for i in chosen[:3]))
+        self.sel_label.configure(text=text)
+        for w in self.order_widgets:
+            if w is self.mode_cb:
+                w.state(['!disabled', 'readonly'] if chosen else ['disabled'])
+            else:
+                w.state(['!disabled'] if chosen else ['disabled'])
         self.map.selected = self.selected
         self.map.draw_vehicles()
 
     def targets(self):
-        # Read the tree itself: <<TreeviewSelect>> arrives after a programmatic selection change.
-        chosen = sorted(int(i) for i in self.tree.selection())
+        chosen = self.roster.selection()
         with self.fleet.lock:
             links = [self.fleet.links[i] for i in chosen
                      if i in self.fleet.links and self.fleet.links[i].vehicle.sysid is not None]
@@ -1813,15 +2319,8 @@ class App:
                 self.events.put(('note', inst, "not stopped: it wasn't started from this folder "
                                                '(another program runs it?)', 'warn'))
 
-    def on_tree_menu(self, e):
-        iid = self.tree.identify_row(e.y)
-        if iid:
-            if iid not in self.tree.selection():
-                self.tree.selection_set(iid)
-            self.popup_menu(e)
-
     def popup_menu(self, e):
-        n = len(self.tree.selection())
+        n = len(self.roster.chosen)
         self.menu.entryconfigure(0, label='Stop vehicle' if n == 1 else 'Stop %d vehicles' % n)
         try:
             self.menu.tk_popup(e.x_root, e.y_root)
@@ -1919,7 +2418,7 @@ class App:
             self.msg('Camera: could not start on port %s: %s' % (port, feed.error), 'err')
             return
         self.feed = feed
-        self.cam_btn.configure(text='Stop camera')
+        self.cam_btn.configure(text='Stop camera', style='Stop.TButton')
         self.cam_port.state(['disabled'])
         self.v_cam_url.set('rtsp://127.0.0.1:%s/video' % port)
         lan = lan_address()
@@ -1936,9 +2435,9 @@ class App:
         self.camera_on(None)
         self.map.draw_camera(None)
         self.cam_photo = None
-        self.cam_btn.configure(text='Start camera')
+        self.cam_btn.configure(text='Start camera', style='Go.TButton')
         self.cam_port.state(['!disabled'])
-        self.cam_status.configure(text='Camera off.')
+        self.camera_says('off')
 
     def camera_on(self, inst):
         """Moves the camera to a vehicle (None: to none), which then sends its attitude and position fast."""
@@ -1977,18 +2476,19 @@ class App:
         feed.rest = location_of(self.v_home.get()) or feed.rest
         st = feed.status
         if st.get('state') != 'running':
-            text = 'Starting the camera ...'
+            brief, more = 'starting ...', ''
         elif not st['live'] or self.cam_inst is None:
-            text = 'No vehicle running: no stream. It starts with the next vehicle.'
+            brief, more = 'waiting for a vehicle', 'No vehicle running: no stream. It starts with the next vehicle.'
         else:
             n = st['watching']
-            text = '%.0f FPS   \u00b7   %s   \u00b7   on #%d' % (
-                st['fps'], 'nobody watching' if n == 0 else '%d watching' % n, self.cam_inst)
+            brief = '%.0f FPS, %s, on #%d' % (st['fps'], 'nobody watching' if n == 0 else '%d watching' % n,
+                                              self.cam_inst)
+            more = ''
             if st['online'] is False:
-                text += '   \u00b7   offline: no new map'
+                more = 'Offline: the camera shows only the map already loaded.'
             elif st['loading'] > 60:       # a new place; the few tiles fetched ahead in flight are not worth a word
-                text += '   \u00b7   loading the map'
-        self.cam_status.configure(text=text)
+                more = 'Loading the map ...'
+        self.camera_says(brief, more)
 
     def camera_tick(self):
         """Ten times a second while the camera is on: its picture in the corner of the map."""
@@ -2013,7 +2513,8 @@ class App:
 
     def on_camera_mode(self, _e=None):
         mode = self.v_cam_mode.get()
-        self.noise_scale.state(['!disabled'] if mode.startswith('Analog') else ['disabled'])
+        self.noise_row.master.show(self.noise_row, mode.startswith('Analog'))
+        self.fit_later()
         if self.feed is not None:
             self.feed.mode = mode
 
@@ -2029,6 +2530,8 @@ class App:
     def copy_camera_url(self):
         self.root.clipboard_clear()
         self.root.clipboard_append(self.v_cam_url.get())
+        self.copy_btn.configure(text='Copied')
+        self.root.after(1200, lambda: self.copy_btn.configure(text='Copy'))
 
     # UI loop
     def tick(self):
@@ -2044,9 +2547,8 @@ class App:
                 self.map.dirty = True
             snaps = self.snapshot()
             self.last = {v.inst: v for v in snaps}
-            self.update_tree(snaps)
-            self.map.update(snaps, self.selected)
             self.update_status(snaps)
+            self.map.update(snaps, self.selected)
             self.update_camera(snaps)
         finally:
             self.root.after(200, self.tick)
@@ -2064,38 +2566,35 @@ class App:
                                 list(v.trail)))
         return out
 
-    def swatch(self, color):
-        img = self.swatches.get(color)
-        if img is None:
-            n = int(12 * self.scale)
-            img = self.swatches[color] = tk.PhotoImage(width=n, height=n)
-            img.put(color, to=(0, 0, n, n))
-        return img
-
-    def update_tree(self, snaps):
-        t = self.tree
-        live = set()
-        for v in snaps:
-            iid = str(v.inst)
-            live.add(iid)
-            batt = '' if v.volt is None else '%.1f V' % v.volt + ('' if v.batt is None else '  %d%%' % v.batt)
-            gps = GPS_FIX[v.fix] if v.fix < len(GPS_FIX) else str(v.fix)
-            vals = (v.sysid, v.type, v.mode, 'ARMED' if v.armed else '', fmt(v.alt), fmt(v.gs), batt,
-                    '%s  %d' % (gps, v.sats) if v.fix > 1 else gps)
-            if t.exists(iid):
-                t.item(iid, values=vals)
-            else:
-                index = sum(1 for c in t.get_children() if int(c) < v.inst)
-                t.insert('', index, iid=iid, text=' %d' % v.inst, image=self.swatch(v.color), values=vals)
-        for iid in t.get_children():
-            if iid not in live:
-                t.delete(iid)
-
     def update_status(self, snaps):
+        """The vehicles' strips, and what the headings say: how many vehicles, the wind as it is now, the newest
+        message when the log is folded."""
         running = sum(L.running for L in self.launches)
-        tiles =' (offline: no map tiles)' if self.map.tiles.online is False else ''
-        self.status.configure(text='%d vehicle%s   \u00b7   %d launch%s running from here%s' % (
-            len(snaps), '' if len(snaps) == 1 else 's', running, '' if running == 1 else 'es', tiles))
+        note = None
+        if not snaps and self.stopping_all:
+            note = ('Stopping every SITL ...', 'The next Start finds every instance and port free.')
+        elif not snaps and running:
+            note = ('Starting ...', 'A vehicle shows here when it reports in, about ten seconds after Start.')
+        self.roster.set(snaps, note)
+        count = '%d' % len(snaps) if snaps else ''
+        if running:
+            count += '%s%d launch%s from this window' % ('   ' if count else '', running, '' if running == 1 else 'es')
+        if self.count_label.cget('text') != count:
+            self.count_label.configure(text=count)
+        self.select_all_btn.state(['!disabled'] if snaps else ['disabled'])
+        w = self.wind
+        if not w.known:
+            wind = 'not set'
+        elif w.now_speed < 0.05:
+            wind = 'calm'
+        else:
+            wind = 'from %03d\u00b0 at %.1f m/s%s' % (round(w.now_dir) % 360, w.now_speed, ', varying' if w.vary else '')
+        self.wind_sec.say(wind)
+        line, tag = self.last_msg
+        self.log_sec.say('' if self.log_sec.opened else line)
+        colour = ERR if tag == 'err' else WARN if tag == 'warn' else DIM
+        if str(self.log_sec.summary.cget('foreground')) != colour:
+            self.log_sec.summary.configure(foreground=colour)
 
     def process_events(self):
         while True:
