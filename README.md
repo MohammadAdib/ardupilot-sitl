@@ -246,3 +246,17 @@ Named locations are resolved by the scripts themselves: the binary only reads th
   (its own folder; uninstalling removes them), `~/Library/Application Support/ArduPilot SITL` on macOS and
   `~/.local/share/ardupilot-sitl` on Linux. `SITL_DATA` names another folder, for `sitl.sh` as well.
 - The icon is drawn by `assets/make_icon.py` (needs Pillow), which writes `assets/icon.png` and `assets/icon.ico`.
+
+## License
+
+[0BSD](LICENSE): use it, change it, share it, sell it. No credit needed. Pull requests are welcome and come in under
+the same terms.
+
+That is for what was made here: the launchers, the GUI, the camera, the packaging and the icon. The rest keeps its own
+license:
+
+- ArduPilot is [GPLv3](copter/COPYING.txt): the SITL builds in `copter/` and `plane/`, their `.parm` files and
+  `autotest/locations.txt`. The source is [ArduPilot/ardupilot](https://github.com/ArduPilot/ardupilot) at the commit in
+  `git.txt`.
+- The Cygwin DLLs beside the Windows builds, and the libraries packed into the installers (among them x264, which is
+  GPL), are open source under their own terms.

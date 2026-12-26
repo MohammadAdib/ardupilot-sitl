@@ -18,12 +18,12 @@ site=https://github.com/MohammadAdib/ardupilot-sitl
 add_sitl() {
   local v
   mkdir -p "$1/autotest" "$1/assets"
-  cp sitl.sh nolog.parm README.md "$1/"
+  cp sitl.sh nolog.parm README.md LICENSE "$1/"
   cp autotest/locations.txt "$1/autotest/"
   cp assets/icon.png "$1/assets/"
   for v in copter plane; do
     mkdir -p "$1/$v"
-    cp "$v/$v.parm" "$v/git.txt" "$v/ardu$v" "$1/$v/"
+    cp "$v/$v.parm" "$v/git.txt" "$v/COPYING.txt" "$v/ardu$v" "$1/$v/"
     chmod 755 "$1/$v/ardu$v"
   done
   chmod 755 "$1/sitl.sh"

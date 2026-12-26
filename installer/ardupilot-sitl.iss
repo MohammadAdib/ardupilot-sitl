@@ -55,6 +55,7 @@ Source: "{#Root}\autotest\locations.txt"; DestDir: "{app}\autotest"; Flags: igno
 Source: "{#Root}\assets\icon.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "{#Root}\assets\icon.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "{#Root}\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: "{#AppUserModelID}"
