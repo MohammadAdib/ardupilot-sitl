@@ -11,6 +11,7 @@ Standard library only, like sitl_gui.py.
 import base64
 import math
 import struct
+import sys
 import zlib
 
 import tkinter as tk
@@ -131,9 +132,9 @@ class Theme:
         base = tkfont.nametofont('TkDefaultFont')
         size = base.actual('size')
         size = size if size > 0 else 9
-        family = next((f for f in ('Bahnschrift', 'DIN Alternate', 'DIN 2014', 'Barlow', 'IBM Plex Sans', 'Inter')
+        family = next((f for f in ('Bahnschrift', 'DIN 2014', 'Barlow', 'IBM Plex Sans', 'Inter')
                        if f in have), None)
-        narrow = next((f for f in ('Bahnschrift SemiCondensed', 'DIN Condensed', 'Barlow Semi Condensed',
+        narrow = next((f for f in ('Bahnschrift SemiCondensed', 'Barlow Semi Condensed',
                                    'IBM Plex Sans Condensed', 'Roboto Condensed', 'DejaVu Sans Condensed')
                        if f in have), family)
         semi = 'Bahnschrift SemiBold' if 'Bahnschrift SemiBold' in have else None
@@ -145,10 +146,10 @@ class Theme:
                 f.configure(family=fam)
             f.configure(size=pt, weight='bold' if bold else 'normal')
             return f
-        if family:
+        if family or sys.platform != 'darwin':           # (X11's text fields have a larger font than the rest)
             for name in ('TkDefaultFont', 'TkTextFont', 'TkMenuFont', 'TkHeadingFont', 'TkTooltipFont'):
                 try:
-                    tkfont.nametofont(name).configure(family=family, size=size + up)
+                    tkfont.nametofont(name).configure(family=family or base.actual('family'), size=size + up)
                 except tk.TclError:
                     pass
         self.font = tkfont.nametofont('TkDefaultFont')

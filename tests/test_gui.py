@@ -64,7 +64,8 @@ class Window:
             ctypes.windll.dwmapi.DwmSetWindowAttribute(wrapper, 13, ctypes.byref(on), 4)
         root.tk.call('tk', 'scaling', scale * 96 / 72)
         # as a program starting at this scale finds it: Tk works it out from the scale of the window before
-        root.tk.call('font', 'configure', 'TkDefaultFont', '-size', 9)
+        if sys.platform != 'darwin':
+            root.tk.call('font', 'configure', 'TkDefaultFont', '-size', 9)
         self.app, self.calls, self.clock = g.App(root), [], 1000
         for k in range(n):
             self.app.fleet.links[21 + k] = FakeLink(21 + k, k, self.calls)
@@ -161,6 +162,7 @@ class Layout(unittest.TestCase):
     def test_100_percent(self):
         self.check(1.0)
 
+    @unittest.skipIf(sys.platform == 'darwin', 'macOS scales the whole window itself')
     def test_150_percent(self):
         self.check(1.5)
 
@@ -183,7 +185,7 @@ class Use(unittest.TestCase):
         self.assertEqual((r.selection(), app.sel_label.cget('text')), ([21], 'To #21'))
         self.assertFalse(any('disabled' in w.state() for w in app.order_widgets))
         self.assertEqual(tuple(app.mode_cb['values']), g.PLANE_MENU)
-        win.click(r.canvas, *self.row(2), state=0x4)                    # Ctrl
+        win.click(r.canvas, *self.row(2), state=g.ADD_KEY)                    # Ctrl
         self.assertEqual(r.selection(), [21, 23])
         self.assertEqual(set(app.mode_cb['values']), set(g.PLANE_MENU) & set(g.COPTER_MENU))
         win.click(r.canvas, *self.row(0))
@@ -194,8 +196,8 @@ class Use(unittest.TestCase):
         (a, ax, ay), (b, bx, by) = self.map.hits[0], self.map.hits[1]
         win.click(self.map.canvas, bx, by)
         self.assertEqual(r.selection(), [b])
-        win.click(self.map.canvas, bx, by, state=0x4, quick=True)
-        win.click(self.map.canvas, ax, ay, state=0x4)
+        win.click(self.map.canvas, bx, by, state=g.ADD_KEY, quick=True)
+        win.click(self.map.canvas, ax, ay, state=g.ADD_KEY)
         self.assertEqual(r.selection(), [a])
 
     def test_commands_go_to_the_selection(self):

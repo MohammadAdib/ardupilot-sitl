@@ -22,6 +22,7 @@ import queue
 import re
 import socket
 import struct
+import sys
 import threading
 import time
 
@@ -52,6 +53,10 @@ NO_HEIGHT = -1e6             # in a height mosaic: nothing loaded here (yet)
 
 # The ground is one mesh of rings round the point under the camera, 2.4 % further out each time.
 RINGS, SEGMENTS, RING_FIRST, RING_LAST = 540, 720, 0.4, 160000.0
+# Where OpenGL is drawn by the processor (a virtual machine, say), all of that takes minutes a picture. There it is
+# done lightly: a coarser mesh, plain texture filtering, and edges left jagged.
+SOFTWARE = re.compile('llvmpipe|softpipe|swrast|swiftshader|software|microsoft basic|gdi generic', re.I)
+LIGHT_RINGS, LIGHT_SEGMENTS = 150, 180
 CAMERA_HEIGHT = 0.4          # metres the lens is kept above the ground
 
 
@@ -194,7 +199,7 @@ class Clipmap:
     Pictures are kept as the JPEG tiles hold them, brightness at full size and colour at half: a third
     of the memory of RGBA, which matters as the stack is the bulk of what the camera takes."""
 
-    def __init__(self, ctx, store, kind, zmax, levels, n):
+    def __init__(self, ctx, store, kind, zmax, levels, n, anisotropy=16.0):
         self.store, self.kind, self.zmax, self.levels, self.n = store, kind, zmax, levels, n
         size = (n * TILE, n * TILE, levels)
         self.textures = []
@@ -204,7 +209,7 @@ class Clipmap:
             if mipmaps:
                 tex.build_mipmaps(0, 4)
                 tex.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
-                tex.anisotropy = min(16.0, ctx.max_anisotropy)
+                tex.anisotropy = min(anisotropy, ctx.max_anisotropy)
             else:
                 tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
             tex.repeat_x = tex.repeat_y = True
@@ -462,7 +467,7 @@ float demLevel(int first, vec2 dm) {        // from this level, or the next coar
 }
 float height(vec2 en, float lod) {
     vec2 dm = en * vec2(u_inv_s, -u_inv_s);
-    int i = int(lod);
+    int i = clamp(int(lod), 0, DEM_LEVELS - 1);
     return mix(demLevel(i, dm), demLevel(min(i + 1, DEM_LEVELS - 1), dm), lod - float(i));
 }
 void main() {
@@ -523,8 +528,11 @@ void main() {
             break;
         }
     }
+    // Pixels just off a triangle's edge are worked out too, and may have no slope to speak of: not a number, which as
+    // a whole one is anything. Kept in range, or a loop from minus two billion would never end.
+    if (!(fine > -100.0 && fine < 100.0)) fine = 0.0;
     float lod = clamp(max(fine, reach), 0.0, float(IMG_LEVELS - 1));
-    int i = int(lod);
+    int i = clamp(int(lod), 0, IMG_LEVELS - 1);
     vec4 img = imagery(i, dm, gx, gy);
     if (lod - float(i) > 0.02) img = mix(img, imagery(min(i + 1, IMG_LEVELS - 1), dm, gx, gy), lod - float(i));
 
@@ -870,19 +878,19 @@ def camera_axes(roll, pitch, yaw):
                      (-sy * cp, -cy * cp, -sp)))
 
 
-def ground_mesh():
+def ground_mesh(rings=RINGS, segments=SEGMENTS):
     """Rings of vertices round the camera and their triangles, the furthest ring first."""
-    radii = RING_FIRST * (RING_LAST / RING_FIRST) ** (np.arange(RINGS) / (RINGS - 1.0))
-    angle = np.arange(SEGMENTS) * (2 * np.pi / SEGMENTS)
-    en = np.zeros((RINGS * SEGMENTS + 1, 2), np.float32)
+    radii = RING_FIRST * (RING_LAST / RING_FIRST) ** (np.arange(rings) / (rings - 1.0))
+    angle = np.arange(segments) * (2 * np.pi / segments)
+    en = np.zeros((rings * segments + 1, 2), np.float32)
     en[:-1, 0] = (radii[:, None] * np.sin(angle)[None, :]).ravel()
     en[:-1, 1] = (radii[:, None] * np.cos(angle)[None, :]).ravel()
-    k = np.arange(RINGS - 2, -1, -1)[:, None] * SEGMENTS
-    j = np.arange(SEGMENTS)[None, :]
-    j1 = (j + 1) % SEGMENTS
-    a, b, c, d = k + j, k + j1, k + SEGMENTS + j, k + SEGMENTS + j1
+    k = np.arange(rings - 2, -1, -1)[:, None] * segments
+    j = np.arange(segments)[None, :]
+    j1 = (j + 1) % segments
+    a, b, c, d = k + j, k + j1, k + segments + j, k + segments + j1
     bands = np.stack((a, d, c, a, b, d), axis=-1)            # counter-clockwise seen from above
-    fan = np.stack((np.full(SEGMENTS, RINGS * SEGMENTS), j1[0], j[0]), axis=-1)
+    fan = np.stack((np.full(segments, rings * segments), j1[0], j[0]), axis=-1)
     return en, np.concatenate((bands.ravel(), fan.ravel())).astype(np.uint32), radii
 
 
@@ -900,15 +908,20 @@ def put(prog, **values):
 class Renderer:
     """Draws the camera's picture. Everything here belongs to the thread that made the OpenGL context."""
 
-    def __init__(self, ctx, store):
+    def __init__(self, ctx, store, light=None):
+        """light: draw it cheaply (None: if the processor has to draw it, see SOFTWARE)."""
         self.ctx, self.store = ctx, store
-        self.img = Clipmap(ctx, store, 'img', IMG_ZMAX, IMG_LEVELS, IMG_N)
+        self.name = ctx.info.get('GL_RENDERER', '')
+        self.light = bool(SOFTWARE.search(self.name)) if light is None else light
+        self.rings, self.segments = (LIGHT_RINGS, LIGHT_SEGMENTS) if self.light else (RINGS, SEGMENTS)
+        self.img = Clipmap(ctx, store, 'img', IMG_ZMAX, IMG_LEVELS, IMG_N, 1.0 if self.light else 16.0)
         self.dem = Clipmap(ctx, store, 'dem', DEM_ZMAX, DEM_LEVELS, DEM_N)
         self.noise = ctx.texture((512, 512), 4, noise_texture().tobytes())
         self.noise.build_mipmaps()
         self.noise.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
-        self.noise.anisotropy = min(8.0, ctx.max_anisotropy)
-        en, index, self.radii = ground_mesh()
+        # (no anisotropic filter in software: Mesa's of 2023, in Ubuntu 22.04, all but never finishes with the far ground)
+        self.noise.anisotropy = 1.0 if self.light else min(8.0, ctx.max_anisotropy)
+        en, index, self.radii = ground_mesh(self.rings, self.segments)
         tri = ctx.buffer(np.array((-1, -1, 3, -1, -1, 3), np.float32).tobytes())
         self.progs, self.vaos = {}, {}
         for name, vert, frag in (('sky', SKY_VERT, SKY_FRAG), ('bright', QUAD_VERT, BRIGHT_FRAG),
@@ -917,7 +930,9 @@ class Renderer:
                                  ('pack', QUAD_VERT, PACK_FRAG), ('copy', QUAD_VERT, COPY_FRAG)):
             self.progs[name] = ctx.program(vertex_shader=vert, fragment_shader=frag)
             self.vaos[name] = ctx.vertex_array(self.progs[name], [(tri, '2f', 'in_pos')])
-        self.progs['ground'] = ctx.program(vertex_shader=GROUND_VERT, fragment_shader=GROUND_FRAG)
+        # (without the anisotropic filter a level has to be chosen by a texel's long side, or it glitters)
+        self.progs['ground'] = ctx.program(vertex_shader=GROUND_VERT, fragment_shader=GROUND_FRAG.replace(
+            'major / 16.0', 'major / 2.0' if self.light else 'major / 16.0'))
         self.vaos['ground'] = ctx.vertex_array(self.progs['ground'], [(ctx.buffer(en.tobytes()), '2f', 'in_en')],
                                                index_buffer=ctx.buffer(index.tobytes()), index_element_size=4)
         self.mode = None
@@ -959,7 +974,7 @@ class Renderer:
             fbo = ctx.framebuffer(color_attachments=[tex])
             self.targets += [fbo, tex]
             return fbo, tex
-        self.f_draw, _ = target((sw, sh), samples=2)
+        self.f_draw, _ = target((sw, sh), samples=0 if self.light else 2)
         self.f_scene, self.t_scene = target((sw, sh))
         self.f_g1a, self.t_g1a = target((sw // 4, sh // 4))
         self.f_g1b, self.t_g1b = target((sw // 4, sh // 4))
@@ -1034,8 +1049,9 @@ class Renderer:
             u_dem_texel=metres / (1 << DEM_ZMAX) / TILE, u_ground=self.ground, u_dem=1, u_dem_lv=dem_lv,
             u_luma=2, u_chroma=3, u_have=4, u_img_lv=img_lv, u_reach=ahead + (IMG_REACH,), u_sharp=0.0, **common)
         limit = min(RING_LAST, max(30000.0, 3570.0 * math.sqrt(max(above, 1.0)) * 1.3 + 20000.0))
-        skip = (RINGS - 1) - int(np.searchsorted(self.radii[:-1], limit))
-        self.vaos['ground'].render(moderngl.TRIANGLES, first=skip * SEGMENTS * 6)
+        skip = (self.rings - 1) - int(np.searchsorted(self.radii[:-1], limit))
+        first, ground = skip * self.segments * 6, self.vaos['ground']
+        ground.render(moderngl.TRIANGLES, vertices=ground.vertices - first, first=first)      # to the end, not past it
         ctx.copy_framebuffer(self.f_scene, self.f_draw)
 
         # Glow: what overflows the sensor, blurred at two sizes.
@@ -1599,6 +1615,15 @@ class Feed(threading.Thread):
         self.ready = threading.Event()        # set once the server listens, or it has failed
         self.grounds = {}
 
+    def start(self):
+        # macOS gives a thread half a megabyte of stack: too little for what OpenGL does in this one.
+        was = threading.stack_size(16 << 20) if sys.platform == 'darwin' else None
+        try:
+            super().start()
+        finally:
+            if was is not None:
+                threading.stack_size(was)
+
     def stop(self):
         self.running = False
 
@@ -1680,7 +1705,8 @@ class Feed(threading.Thread):
             if now - rate_t >= 1.0:
                 made, frames, rate_t = frames / (now - rate_t), 0, now
             self.status = {'state': 'running', 'live': True, 'fps': made, 'watching': watching,
-                           'loading': renderer.loading(), 'online': self.store.online}
+                           'loading': renderer.loading(), 'online': self.store.online, 'light': renderer.light,
+                           'renderer': renderer.name}
             # Full rate while someone watches; a few pictures a second otherwise, which keeps the map loaded
             # and the stream ready to start at once.
             rate = fps if watching else min(fps, 10) if self.want_preview else 3
@@ -1688,6 +1714,8 @@ class Feed(threading.Thread):
             wait = due - time.perf_counter()
             if wait < -0.25:
                 due = time.perf_counter()
+                if renderer.light:           # drawing holds up every other thread: leave the window its turn
+                    time.sleep(0.03)
             while wait > 0.003 and renderer.store.done:       # use the pause for tiles that came in
                 renderer.take_tiles(min(wait - 0.002, 0.008))
                 wait = due - time.perf_counter()
@@ -1764,7 +1792,6 @@ def still(path, mode, lat, lon, alt, roll=0.0, pitch=0.0, yaw=0.0, weak=0.0, set
 
 
 if __name__ == '__main__':
-    import sys
     args = sys.argv[1:]
     if len(args) < 4:
         sys.exit(still.__doc__)

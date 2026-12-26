@@ -48,11 +48,28 @@ import sitl_net
 import sitl_ui as ui
 from sitl_ui import INK, PANEL, WELL, FIELD, LINE, EDGE, TEXT, DIM, FAINT, GO, STOP, CAUTION, SELECT, SELECT_BG, ERR, WARN
 
-# Folder with sitl.ps1, copter/, plane/ ...: next to the script, or next to the .exe when
-# built with PyInstaller (the Windows installer), whose own files unpack elsewhere.
+# Folder with sitl.ps1 / sitl.sh, copter/, plane/ ...: next to the script, or next to the program when
+# built with PyInstaller (the installers), whose own files are elsewhere; in a Mac app, Contents/Resources.
 FROZEN = getattr(sys, 'frozen', False)
+IS_WIN, IS_MAC = sys.platform == 'win32', sys.platform == 'darwin'
 ROOT = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
-IS_WIN = sys.platform == 'win32'
+if FROZEN and IS_MAC:
+    ROOT = os.path.join(os.path.dirname(ROOT), 'Resources')
+
+
+def data_folder():
+    """Where the runN folders and the map tiles go: beside the program, except for the installed Linux and macOS
+    ones, which can't write there. sitl.sh is told by the same variable."""
+    if os.environ.get('SITL_DATA'):
+        return os.path.abspath(os.environ['SITL_DATA'])
+    if not FROZEN or IS_WIN:
+        return ROOT
+    if IS_MAC:
+        return os.path.expanduser('~/Library/Application Support/ArduPilot SITL')
+    return os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'ardupilot-sitl')
+
+
+DATA = data_folder()
 APP_ID = 'ArduPilot.SITL'   # Windows taskbar identity; the installer's shortcuts use the same
 MAX_INSTANCES = 100            # instances 0..99 are watched (sitl -Swarm launches up to 100)
 SERIAL2_PORT = 5763            # SITL SERIAL2 TCP port of instance 0, +10 per instance
@@ -546,7 +563,20 @@ def launch_command(vehicle, model, home, swarm, spacing, speedup, inst, wipe, lo
     return cmd
 
 
-POPEN_KW = {'creationflags': subprocess.CREATE_NO_WINDOW} if IS_WIN else {'start_new_session': True}
+def launch_env():
+    """The environment sitl.sh runs in: told where to write, and without the library path the packaged program
+    set for itself, whose libraries are not for the programs it starts."""
+    env = dict(os.environ, SITL_DATA=DATA)
+    if FROZEN:
+        for name in ('LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH'):
+            env.pop(name, None)
+            if env.get(name + '_ORIG'):
+                env[name] = env[name + '_ORIG']
+    return env
+
+
+POPEN_KW = ({'creationflags': subprocess.CREATE_NO_WINDOW} if IS_WIN else
+            {'start_new_session': True, 'env': launch_env()})
 
 
 def kill_tree(proc):
@@ -570,6 +600,36 @@ def kill_tree(proc):
         pass
 
 
+def unix_processes():
+    """[(pid, command line)] of every process, on Linux and macOS."""
+    found = []
+    if IS_MAC:
+        out = subprocess.run(['ps', '-axww', '-o', 'pid=,command='], capture_output=True, timeout=10).stdout
+        for line in out.decode('utf-8', 'replace').splitlines():
+            pid, _, cmd = line.strip().partition(' ')
+            if pid.isdigit():
+                found.append((int(pid), cmd.strip()))
+        return found
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            with open('/proc/%s/cmdline' % pid, 'rb') as f:
+                found.append((int(pid), f.read().replace(b'\0', b' ').decode('utf-8', 'replace').strip()))
+        except OSError:
+            pass
+    return found
+
+
+def working_folder(pid):
+    """The folder a process runs in ('' if it can't be told), on Linux and macOS."""
+    try:
+        if IS_MAC:
+            out = subprocess.run(['lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn'], capture_output=True, timeout=10).stdout
+            return next((x[1:] for x in out.decode('utf-8', 'replace').splitlines() if x.startswith('n')), '')
+        return os.readlink('/proc/%d/cwd' % pid)
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
 INSTANCE_ARG = re.compile(r'(?:^|\s)(?:-I|--instance)[\s=]+(\d+)(?=\s|$)')
 
 
@@ -577,7 +637,7 @@ def sitl_pids(inst):
     """PIDs of the SITL process of instance inst that sitl.ps1 / sitl.sh started from this folder.
 
     Other simulators on the machine (another copy of SITL, a GCS's own) never match: on Windows
-    the binary must be this folder's, on Linux the process must run in this folder's runN.
+    the binary must be this folder's, elsewhere the process must run in our runN folder.
     """
     pids = []
     if IS_WIN:
@@ -593,18 +653,12 @@ def sitl_pids(inst):
             if pid.isdigit() and m and int(m.group(1)) == inst and os.path.normcase(exe).startswith(here):
                 pids.append(int(pid))
     else:
-        run_dirs = {os.path.realpath(os.path.join(ROOT, v, 'run%d' % inst)) for v in ('copter', 'plane')}
-        for pid in filter(str.isdigit, os.listdir('/proc')):
-            try:
-                if os.path.realpath(os.readlink('/proc/%s/cwd' % pid)) not in run_dirs:
-                    continue
-                with open('/proc/%s/cmdline' % pid, 'rb') as f:
-                    cmd = f.read().replace(b'\0', b' ').decode('utf-8', 'replace')
-            except OSError:
-                continue
+        run_dirs = {os.path.realpath(os.path.join(DATA, v, 'run%d' % inst)) for v in ('copter', 'plane')}
+        for pid, cmd in unix_processes():
             m = INSTANCE_ARG.search(cmd)
-            if m and int(m.group(1)) == inst:
-                pids.append(int(pid))
+            if (m and int(m.group(1)) == inst and SITL_PATH.match(cmd)
+                    and os.path.realpath(working_folder(pid)) in run_dirs):
+                pids.append(pid)
     return pids
 
 
@@ -621,14 +675,15 @@ def stop_sitl(inst):
 
 # ArduPilot SITL binaries (on Windows with .exe and capitals, e.g. ArduCopter.exe).
 SITL_NAMES = ('arducopter', 'arducopter-heli', 'arduplane', 'ardurover', 'ardusub', 'antennatracker', 'blimp')
+SITL_PATH = re.compile(r'(?:.*?/)?(?:%s)(?=\s|$)' % '|'.join(SITL_NAMES), re.I)       # at the start of a command line
 SITL_MODEL_ARG = re.compile(r'(?:^|\s)(?:-M|--model)(?:[\s=]|$)')
 
 
 def all_sitl_processes():
     """[(pid, path)] of every ArduPilot SITL process on this computer, whoever started it.
 
-    On Linux a process must also carry SITL's -M/--model argument: a Linux flight controller (a Navio,
-    say) runs the same binary names for real, and is never touched. On Windows these binaries are SITL.
+    Elsewhere than on Windows a process must also carry SITL's -M/--model argument: a Linux flight controller (a
+    Navio, say) runs the same binary names for real, and is never touched. On Windows these binaries are SITL.
     """
     found = []
     if IS_WIN:
@@ -643,14 +698,10 @@ def all_sitl_processes():
             if pid.strip().isdigit():
                 found.append((int(pid), path.strip()))
     else:
-        for pid in filter(str.isdigit, os.listdir('/proc')):
-            try:
-                with open('/proc/%s/cmdline' % pid, 'rb') as f:
-                    argv = [a.decode('utf-8', 'replace') for a in f.read().split(b'\0')]
-            except OSError:
-                continue
-            if os.path.basename(argv[0]).lower() in SITL_NAMES and SITL_MODEL_ARG.search(' '.join(argv)):
-                found.append((int(pid), argv[0]))
+        for pid, cmd in unix_processes():
+            m = SITL_PATH.match(cmd)          # the program itself, not one given its path ("gdb .../arduplane"):
+            if m and SITL_MODEL_ARG.search(cmd) and ('/' not in m.group() or os.path.exists(m.group())):
+                found.append((pid, m.group()))
     return found
 
 
@@ -835,7 +886,7 @@ class TileCache:
     def __init__(self, tile_px):
         self.px = tile_px              # 256, or 512 on high-DPI screens
         self.style = 'Satellite'
-        self.dir = os.path.join(ROOT, '.cache', 'tiles')
+        self.dir = os.path.join(DATA, '.cache', 'tiles')
         self.mem = collections.OrderedDict()
         self.pending = set()
         self.failed = {}
@@ -928,7 +979,7 @@ class TileCache:
 def trim_tile_cache(limit=CACHE_LIMIT):
     """Keeps .cache/tiles within its limit by deleting the tiles downloaded longest ago. Done when the window
     closes: the camera fetches fine tiles all along a flight, so the cache would otherwise grow without end."""
-    files, folders = [], [os.path.join(ROOT, '.cache', 'tiles')]
+    files, folders = [], [os.path.join(DATA, '.cache', 'tiles')]
     while folders:
         try:
             with os.scandir(folders.pop()) as entries:
@@ -957,6 +1008,11 @@ def fmt(value, digits=1):
     return '%.*f' % (digits, 0.0 if abs(value) < 0.5 * 10 ** -digits else value)
 
 
+# On a Mac the right button is the second one, and Control with the left one stands in for it.
+RIGHT_CLICK = ('<Button-2>', '<Control-Button-1>') if IS_MAC else ('<Button-3>',)
+ADD_KEY = 0x8 if IS_MAC else 0x4         # held in a click to add to the selection: Command, or Ctrl
+
+
 class MapView:
     """The map, and on it everything that belongs to the map: its own controls (zoom, fit, follow, the kind of
     map), the scale, the wind and the camera's picture, all drawn on the canvas so the map keeps the whole pane."""
@@ -980,6 +1036,7 @@ class MapView:
         self.autofit, self.fit_count = True, -1
         self.had_vehicles = False
         self.press = None
+        self.wheeled = 0.0
         self.dirty = True
         self.cam_image, self.cam_box, self.cam_big, self.cam_text = None, None, False, ''
         self.controls = []        # what can be clicked on the map itself: (x0, y0, x1, y1, name, action)
@@ -991,12 +1048,13 @@ class MapView:
         c.bind('<B1-Motion>', self.on_drag)
         c.bind('<ButtonRelease-1>', self.on_release)
         c.bind('<Double-Button-1>', self.on_double)
-        c.bind('<MouseWheel>', lambda e: self.zoom_at(e.x, e.y, 1 if e.delta > 0 else -1))
+        c.bind('<MouseWheel>', self.on_wheel)
         c.bind('<Button-4>', lambda e: self.zoom_at(e.x, e.y, 1))
         c.bind('<Button-5>', lambda e: self.zoom_at(e.x, e.y, -1))
         c.bind('<Motion>', self.on_motion)
         c.bind('<Leave>', self.on_leave)
-        c.bind('<Button-3>', self.on_menu)
+        for event in RIGHT_CLICK:
+            c.bind(event, self.on_menu)
 
     # view
     def origin(self):
@@ -1086,6 +1144,14 @@ class MapView:
         self.zoom = nz
         self.autofit = False
         self.redraw()
+
+    def on_wheel(self, e):
+        if IS_MAC:                     # a trackpad sends dozens of these a second, and goes on when let go
+            now = time.monotonic()
+            if now - self.wheeled < 0.12:
+                return
+            self.wheeled = now
+        self.zoom_at(e.x, e.y, 1 if e.delta > 0 else -1)
 
     def zoom_by(self, d):
         self.zoom_at(self.canvas.winfo_width() / 2, self.canvas.winfo_height() / 2, d)
@@ -1336,7 +1402,7 @@ class MapView:
                 action()
                 self.draw_vehicles()
         elif not press[4]:
-            ctrl = bool(e.state & 0x4)
+            ctrl = bool(e.state & ADD_KEY)
             inst = self.vehicle_at(e.x, e.y)
             if inst is not None:
                 self.app.select_vehicle(inst, toggle=ctrl)
@@ -1407,7 +1473,8 @@ class Roster:
         c.bind('<ButtonPress-1>', self.on_press)
         c.bind('<B1-Motion>', self.on_drag)
         c.bind('<ButtonRelease-1>', lambda e: setattr(self, 'grab', None))
-        c.bind('<Button-3>', self.on_menu)
+        for event in RIGHT_CLICK:
+            c.bind(event, self.on_menu)
         c.bind('<MouseWheel>', lambda e: self.scroll(-3 if e.delta > 0 else 3))
         c.bind('<Button-4>', lambda e: self.scroll(-3))
         c.bind('<Button-5>', lambda e: self.scroll(3))
@@ -1415,7 +1482,7 @@ class Roster:
         c.bind('<Leave>', lambda e: self.on_motion(None))
         c.bind('<Up>', lambda e: self.step(-1, e))
         c.bind('<Down>', lambda e: self.step(1, e))
-        c.bind('<Control-a>', lambda e: self.select(v.inst for v in self.rows))
+        c.bind('<Command-a>' if IS_MAC else '<Control-a>', lambda e: self.select(v.inst for v in self.rows))
         c.bind('<Escape>', lambda e: self.select(()))
 
     # what is selected
@@ -1492,7 +1559,7 @@ class Roster:
                 a, b = sorted((insts.index(self.anchor), insts.index(v.inst)))
                 return self.select(insts[a:b + 1])
         self.anchor = v.inst
-        if e.state & 0x4:
+        if e.state & ADD_KEY:
             self.toggle(v.inst)
         else:
             self.select((v.inst,))
@@ -1614,6 +1681,9 @@ class Roster:
                                y2 + 4 * s - 1, outline='', fill=colour)
             c.create_text(mx + 31 * s, y2, text='%d%%' % v.batt, anchor='w', font=th.figure, fill=TEXT)
             mx += 31 * s + num('100%') + 6 * s
+        elif v.batt is not None and mx + num('%d%%' % v.batt) <= right:              # or only the charge
+            c.create_text(mx, y2, text='%d%%' % v.batt, anchor='w', font=th.figure, fill=TEXT)
+            mx += num('100%') + 6 * s
         if v.volt is not None and mx + sml('%.1f V' % v.volt) <= right:
             c.create_text(mx, y2, text='%.1f V' % v.volt, anchor='w', font=th.figure_small, fill=DIM)
 
@@ -1645,7 +1715,7 @@ Snap = collections.namedtuple('Snap', 'inst sysid color is_plane type mode armed
 class App:
     def __init__(self, root):
         self.root = root
-        self.scale = root.winfo_fpixels('1i') / 96.0
+        self.scale = 1.0 if IS_MAC else root.winfo_fpixels('1i') / 96.0       # macOS scales the whole window itself
         self.events = queue.Queue()
         self.fleet = Fleet(self.events)
         self.launches = []
@@ -2199,7 +2269,7 @@ class App:
         self.events.put(('stopped_all', found, left, error))
 
     def stopped_all(self, found, left, error):
-        here = os.path.normcase(os.path.join(ROOT, ''))
+        here = tuple(os.path.normcase(os.path.join(p, '')) for p in (ROOT, DATA))
         ended = [p for p in found if p not in left]
         others = sum(1 for _, path in ended if path and not os.path.normcase(path).startswith(here))
         if error:
@@ -2408,7 +2478,7 @@ class App:
                      'av pillow   or run %s without arguments, which does it for you.'
                      % (e, 'py' if IS_WIN else 'python3', 'sitl.ps1' if IS_WIN else 'sitl.sh'), 'err')
             return
-        feed = sitl_video.Feed(os.path.join(ROOT, '.cache', 'tiles'), int(port), CAMERA_HOST)
+        feed = sitl_video.Feed(os.path.join(DATA, '.cache', 'tiles'), int(port), CAMERA_HOST)
         feed.mode, feed.fps = self.v_cam_mode.get(), int(self.v_cam_fps.get())
         feed.noise, feed.want_preview = self.v_noise.get(), True
         feed.rest = location_of(self.v_home.get()) or DEFAULT_CENTER + (0.0,)
@@ -2488,6 +2558,9 @@ class App:
                 more = 'Offline: the camera shows only the map already loaded.'
             elif st['loading'] > 60:       # a new place; the few tiles fetched ahead in flight are not worth a word
                 more = 'Loading the map ...'
+            elif st['light']:
+                more = ('No graphics card is used here (%s), so the picture is coarse and slow.'
+                        % st['renderer'].split(' (')[0])
         self.camera_says(brief, more)
 
     def camera_tick(self):
@@ -2642,6 +2715,9 @@ class App:
 
 
 def main():
+    if '--check' in sys.argv[1:-1]:          # sitl_gui.py --check FILE: how CI tries out the packaged program
+        import sitl_check
+        sys.exit(sitl_check.run(sys.argv[-1]))
     if IS_WIN:
         import ctypes
         try:

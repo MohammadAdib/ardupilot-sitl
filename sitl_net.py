@@ -10,10 +10,13 @@ before it tries the IPv4 one that works: over a minute for one tile, and a map t
 import http.client
 import itertools
 import socket
+import ssl
+import sys
 import time
 
 PATIENCE = 3.0        # seconds one address gets to answer
 FORGET = 300.0        # seconds an address family that didn't answer is tried last
+_context = None       # made by the first request, for all of them
 _failed = {}          # address family -> when it last didn't answer (it is the route that is down, not one server)
 
 
@@ -47,6 +50,22 @@ def connect(address, timeout=10.0, source_address=None):
     raise error or OSError('no address for %s' % host)
 
 
+def context():
+    """What HTTPS certificates are checked with. The packaged Linux and macOS programs bring their own list of
+    authorities (certifi): Python's is where it was on the machine they were built on, which may not be here."""
+    global _context
+    if _context is None:
+        made = ssl.create_default_context()
+        if sys.platform != 'win32':
+            try:
+                import certifi
+                made.load_verify_locations(certifi.where())
+            except (ImportError, OSError):
+                pass
+        _context = made
+    return _context
+
+
 class Fetcher:
     """GETs from HTTPS servers, over one connection to each that is kept open from one request to the next (a new
     TLS handshake for every tile takes several times as long). Not for sharing between threads: one each."""
@@ -62,7 +81,7 @@ class Fetcher:
             conn = self.conns.get(host)
             try:
                 if conn is None:
-                    conn = self.conns[host] = http.client.HTTPSConnection(host, timeout=self.timeout)
+                    conn = self.conns[host] = http.client.HTTPSConnection(host, timeout=self.timeout, context=context())
                     conn._create_connection = connect       # http.client's own hook for how its socket is made
                 conn.request('GET', '/' + path, headers={'User-Agent': self.agent})
                 reply = conn.getresponse()

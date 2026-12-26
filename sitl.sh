@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch ArduPilot SITL on Linux for copter or plane (counterpart of sitl.ps1).
+# Launch ArduPilot SITL on Linux or macOS for copter or plane (counterpart of sitl.ps1).
 #
 #   ./sitl.sh                                      # no arguments: open the GUI (sitl_gui.py)
 #   ./sitl.sh --speedup 2                          # options without a vehicle: a plane
@@ -18,10 +18,16 @@
 # The bundled .exe files are Windows-only, so on first run this downloads the
 # official Linux SITL build from firmware.ardupilot.org into <vehicle>/. Where no
 # prebuilt runs (e.g. 64-bit Raspberry Pi OS) it builds one from ArduPilot source
-# at the commit in <vehicle>/git.txt. --bin PATH uses your own build instead.
+# at the commit in <vehicle>/git.txt; so it does on macOS, for which there is no
+# prebuilt at all. --bin PATH uses your own build instead.
+#
+# What it writes (runN folders, downloaded and built binaries) goes beside this script, or
+# into $SITL_DATA if that is set: the installed app is in a folder it can't write to.
+# Runs in bash 3.2, which is what macOS has.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+data="${SITL_DATA:-$root}"
 
 usage() {
   cat <<EOF
@@ -46,6 +52,7 @@ Usage: $0 [copter|plane] [options] [-- extra SITL args]
   --bin PATH        use this SITL binary instead of the downloaded one
   --update          re-download the Linux binary
   --build           build the binary from ArduPilot source (automatic if no prebuilt exists)
+  --fetch-only      only get (download or build) the binary, then exit
   -h, --help        show this help
 EOF
 }
@@ -90,6 +97,13 @@ install_pkgs() {
 }
 
 open_gui() {
+  if [[ "$(uname -s)" == Darwin ]]; then
+    has_module tkinter || die "the GUI needs Python 3.8+ with tkinter (brew install python-tk), or use the app:
+  https://github.com/MohammadAdib/ardupilot-sitl/releases/latest"
+    nohup python3 "$root/sitl_gui.py" </dev/null >/dev/null 2>&1 &
+    echo "Opened the SITL GUI."
+    return
+  fi
   [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] ||
     die "no display to open the GUI on (an SSH session?); launch a vehicle directly instead: $0 copter"
   local need=()
@@ -151,6 +165,7 @@ tcp_port=
 bin=
 update=0
 build=0
+fetch_only=0
 extra=()
 
 need() { [[ $# -ge 2 ]] || die "$1 needs a value"; }
@@ -158,7 +173,7 @@ while [[ $# -gt 0 ]]; do
   [[ "$1" == -- ]] && { shift; extra=("$@"); break; }
   [[ "$1" == -* ]] || { usage >&2; die "unexpected argument: $1"; }
   # Accept both GNU style (--wait-for-gcs) and sitl.ps1 style (-WaitForGcs), any case.
-  key="${1,,}"; key="${key#-}"; key="${key#-}"; key="${key//[-_]/}"
+  key="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"; key="${key#-}"; key="${key#-}"; key="${key//[-_]/}"
   case "$key" in
     model)             need "$@"; model="$2"; shift 2 ;;
     home|location)     need "$@"; location="$2"; shift 2 ;;
@@ -174,6 +189,7 @@ while [[ $# -gt 0 ]]; do
     waitforgcs)        wait_gcs=1; shift ;;
     update)            update=1; shift ;;
     build)             build=1; shift ;;
+    fetchonly)         fetch_only=1; shift ;;
     h|help|\?)         usage; exit 0 ;;
     *)                 usage >&2; die "unknown option: $1" ;;
   esac
@@ -194,7 +210,9 @@ fi
 # (smaller ones are offsets from 5760 + 10*instance).
 tcp_port_for() { echo $((tcp_port + 10 * ($1 - instance))); }
 
-dir="$root/$vehicle"
+dir="$root/$vehicle"            # what comes with the program
+data_dir="$data/$vehicle"       # what is written: the same folder, unless SITL_DATA is set
+mkdir -p "$data_dir"
 defaults="$dir/$vehicle.parm"
 # SITL takes a comma-separated list of defaults files; nolog.parm sets LOG_BACKEND_TYPE 0.
 [[ $log -eq 1 ]] || defaults+=",$root/nolog.parm"
@@ -211,21 +229,22 @@ download() {
     echo "need curl or wget to download the SITL binary" >&2; return 1
   fi
   fetch "$url/$bin_name" "$bin.tmp" || { rm -f "$bin.tmp"; return 1; }
-  fetch "$url/git-version.txt" "$dir/git-linux.txt" 2>/dev/null || rm -f "$dir/git-linux.txt"
+  fetch "$url/git-version.txt" "$data_dir/git-linux.txt" 2>/dev/null || rm -f "$data_dir/git-linux.txt"
   chmod +x "$bin.tmp"
   mv "$bin.tmp" "$bin"
 }
 
 # Build from source at the same commit as the bundled Windows binaries
-# (for platforms with no official prebuilt, e.g. 64-bit Raspberry Pi OS).
+# (for platforms with no official prebuilt, e.g. 64-bit Raspberry Pi OS and macOS).
 build_from_source() {
-  local src="$root/.build/ardupilot" commit jobs
+  local src="$data/.build/ardupilot" commit jobs mem_gb
   commit="$(awk '/^commit /{print $2; exit}' "$dir/git.txt")"
   for t in git python3 g++ make; do
-    command -v "$t" >/dev/null || die "building needs '$t' (sudo apt install git python3 python3-venv g++ make)"
+    command -v "$t" >/dev/null || die "building needs '$t' (sudo apt install git python3 python3-venv g++ make;
+  on macOS: xcode-select --install)"
   done
-  echo "No prebuilt SITL for $(uname -m): building $bin_name from ArduPilot source at ${commit:0:10}."
-  echo "This is a one-time step and can take 30-60+ minutes on a Raspberry Pi."
+  echo "Building $bin_name for $(uname -sm) from ArduPilot source at ${commit:0:10}."
+  echo "This is a one-time step: a few minutes on a PC or Mac, 30-60 or more on a Raspberry Pi."
   if [[ ! -d "$src/.git" ]]; then
     mkdir -p "$src"
     git -C "$src" init -q
@@ -242,8 +261,9 @@ build_from_source() {
     "$src/.venv/bin/pip" install -q empy==3.3.4 pexpect future lxml dronecan
   fi
   # ~1 GB RAM per compile job; keep low-memory Pis from swapping to death.
-  jobs=$(nproc)
-  local mem_gb=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1024 / 1024 ))
+  jobs=$(getconf _NPROCESSORS_ONLN)
+  if [[ -r /proc/meminfo ]]; then mem_gb=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1024 / 1024 ))
+  else mem_gb=$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 )); fi
   (( mem_gb >= 1 && mem_gb < jobs )) && jobs=$mem_gb
   (( jobs < 1 )) && jobs=1
   (
@@ -255,16 +275,18 @@ build_from_source() {
   cp "$src/build/sitl/bin/$bin_name" "$bin.tmp"
   chmod +x "$bin.tmp"
   mv "$bin.tmp" "$bin"
-  { echo "built from source"; cat "$dir/git.txt"; } > "$dir/git-linux.txt"
+  { echo "built from source"; cat "$dir/git.txt"; } > "$data_dir/git-linux.txt"
 }
 
-# Get a Linux SITL binary if we don't have one yet.
+# Get a SITL binary if we don't have one yet: the installed app comes with them.
 if [[ -z "$bin" ]]; then
-  bin="$dir/$bin_name"
+  bin="$data_dir/$bin_name"
+  [[ -x "$bin" || ! -x "$dir/$bin_name" || $update -eq 1 || $build -eq 1 ]] || bin="$dir/$bin_name"
   if [[ $update -eq 1 || $build -eq 1 || ! -x "$bin" ]]; then
-    case "$(uname -m)" in
-      x86_64|amd64)  plats=(SITL_x86_64_linux_gnu) ;;
-      armv7l|armv6l) plats=(SITL_arm_linux_gnueabihf) ;;
+    case "$(uname -s) $(uname -m)" in
+      Linux\ x86_64|Linux\ amd64)  plats=(SITL_x86_64_linux_gnu) ;;
+      Linux\ armv7l|Linux\ armv6l) plats=(SITL_arm_linux_gnueabihf) ;;
+      # macOS has no official build either.
       # 64-bit ARM (e.g. Raspberry Pi 5): no official build, and the armhf one
       # needs 32-bit libs and breaks on 16K-page kernels, so build from source.
       *)             plats=() ;;
@@ -277,6 +299,7 @@ if [[ -z "$bin" ]]; then
   fi
 fi
 [[ -x "$bin" ]] || die "SITL binary not found or not executable: $bin"
+[[ $fetch_only -eq 0 ]] || { echo "Ready: $bin"; exit 0; }
 
 # The binary only knows the locations.txt baked into it, so resolve names
 # from our own copy (like sim_vehicle.py does) and pass coordinates.
@@ -314,7 +337,7 @@ sitl_args() {
 }
 
 # eeprom.bin, logs and terrain land in the working directory, so keep one per instance.
-run_dir_for() { run_dir="$dir/run$1"; mkdir -p "$run_dir"; }
+run_dir_for() { run_dir="$data_dir/run$1"; mkdir -p "$run_dir"; }
 
 if (( swarm == 1 )); then
   sitl_args "$instance" "$location" 0
@@ -364,7 +387,7 @@ echo
 echo "  Logs: $vehicle/runN/sitl.log   Ctrl+C to stop all"
 echo
 
-declare -A reported=()
+reported=()
 while :; do
   sleep 1
   alive=0
@@ -373,7 +396,7 @@ while :; do
       alive=$((alive + 1))
     elif [[ -z "${reported[$i]:-}" ]]; then
       reported[$i]=1
-      printf '\033[33m  instance %s exited; see %s\033[0m\n' "${insts[$i]}" "$dir/run${insts[$i]}/sitl.log"
+      printf '\033[33m  instance %s exited; see %s\033[0m\n' "${insts[$i]}" "$data_dir/run${insts[$i]}/sitl.log"
     fi
   done
   (( alive > 0 )) || break

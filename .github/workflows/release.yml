@@ -1,9 +1,11 @@
-# On every push to main: test the GUI, build it into an .exe, wrap it and the SITL builds in a Windows
-# installer, and refresh the one "latest" release with it. The release is updated in place
-# (its tag moved to the new commit, its installer replaced), so there is only ever one, and
+# On every push to main: test the GUI, build it for Windows, Linux and macOS, pack it with the SITL
+# builds into an installer for each, try the installed programs out, and refresh the one "latest"
+# release with them. The release is updated in place (its tag moved to the new commit, its files
+# replaced), so there is only ever one, and links such as
 #   https://github.com/<owner>/<repo>/releases/latest/download/ArduPilot-SITL-Setup.exe
-# always serves the newest installer.
-name: Windows installer
+# always serve the newest installer. If any system fails, the release stays as it was.
+# On other branches (or started by hand there) everything but the release is done.
+name: Installers
 
 on:
   push:
@@ -11,16 +13,23 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 # A newer push makes an older, still-running build pointless.
 concurrency:
-  group: latest-release
+  group: installers-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  VERSION: 1.0.${{ github.run_number }}
+  # pillow: satellite map tiles; numpy, moderngl, av: the camera (sitl_video.py), whose OpenGL backend
+  # (glcontext) is loaded by name, so PyInstaller has to be told to take it along; certifi: sitl_net.py.
+  PACKAGES: pyinstaller pillow numpy moderngl av certifi
+
 jobs:
-  installer:
+  windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
@@ -32,46 +41,190 @@ jobs:
 
       - name: Build the GUI exe (PyInstaller)
         run: |
-          # pillow: satellite map tiles; numpy, moderngl, av: the camera (sitl_video.py), whose OpenGL
-          # backend (glcontext) is loaded by name, so PyInstaller has to be told to take it along.
-          python -m pip install --disable-pip-version-check --quiet pyinstaller pillow numpy moderngl av
+          python -m pip install --disable-pip-version-check --quiet $env:PACKAGES.Split(' ')
           python -m PyInstaller --noconfirm --clean --windowed --name "ArduPilot SITL" --icon assets/icon.ico --collect-submodules glcontext sitl_gui.py
 
       - name: Build the installer (Inno Setup)
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
-          & $iscc /Qp "/DAppVersion=1.0.${{ github.run_number }}" installer\ardupilot-sitl.iss
+          & $iscc /Qp "/DAppVersion=$env:VERSION" installer\ardupilot-sitl.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-Item dist\ArduPilot-SITL-Setup.exe | Format-Table Name, Length
 
+      - name: Install it and try it out
+        timeout-minutes: 8
+        env:
+          SITL_CHECK_CAMERA: optional      # these machines have no graphics
+        run: |
+          Start-Process -Wait dist\ArduPilot-SITL-Setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          $exe = "$env:LOCALAPPDATA\Programs\ArduPilot SITL\ArduPilot SITL.exe"
+          $p = Start-Process -PassThru $exe -ArgumentList '--check', "$PWD\check.txt"
+          $null = $p.Handle
+          if (-not $p.WaitForExit(400000)) { $p.Kill(); 'It hung.' }
+          Get-Content check.txt
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/ArduPilot-SITL-Setup.exe
+          if-no-files-found: error
+
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-22.04 }        # the oldest there is: runs on it and on newer ones
+          - { name: macos-arm64, os: macos-15 }
+          - { name: macos-x86_64, os: macos-15-intel }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'      # for SITL; the oldest macOS the Python packages are made for
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      # SITL at the commit of the bundled Windows builds. It takes a while, and only changes with that commit.
+      - name: SITL builds from before
+        id: sitl
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            copter/arducopter
+            plane/arduplane
+          key: sitl-${{ matrix.os }}${{ runner.os == 'macOS' && '-for-14.0' || '' }}-${{ hashFiles('copter/git.txt', 'plane/git.txt') }}
+
+      - name: Build SITL
+        if: steps.sitl.outputs.cache-hit != 'true'
+        run: |
+          for v in copter plane; do /bin/bash ./sitl.sh $v --build --fetch-only; done
+          strip copter/arducopter plane/arduplane
+          ls -lh copter/arducopter plane/arduplane
+
+      - name: Keep the SITL builds         # now, whatever becomes of the rest
+        if: steps.sitl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            copter/arducopter
+            plane/arduplane
+          key: ${{ steps.sitl.outputs.cache-primary-key }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Packages
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq xvfb libgl1-mesa-dri libgl1 fonts-dejavu-core
+          fi
+          python -m pip install --disable-pip-version-check --quiet $PACKAGES
+
+      - name: Test the GUI
+        timeout-minutes: 10
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            xvfb-run -a -s '-screen 0 3200x2000x24' python tests/test_gui.py -v
+          else
+            python tests/test_gui.py -v
+          fi
+
+      - name: Build the GUI (PyInstaller)
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --name "ArduPilot SITL" --icon assets/icon.png \
+            --osx-bundle-identifier io.github.mohammadadib.ardupilot-sitl --collect-submodules glcontext sitl_gui.py
+
+      - name: Pack it
+        run: /bin/bash installer/package.sh "$VERSION"
+
+      - name: Install it and try it out
+        timeout-minutes: 12
+        run: |
+          # As a desktop starts it: from elsewhere, and with none of this job's Python to lean on.
+          try_out() {
+            env -i HOME="$HOME" USER="$USER" LANG=en_US.UTF-8 PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@" --check "$HOME/check.txt" &
+            local p=$! i
+            for i in $(seq 420); do kill -0 $p 2>/dev/null || { wait $p; return; }; sleep 1; done
+            echo "It hung."; kill -9 $p; return 1
+          }
+          if [[ $RUNNER_OS == Linux ]]; then
+            sudo apt-get install -y -qq ./dist/*.deb > /dev/null
+            cd /
+            try_out xvfb-run -a -s '-screen 0 1920x1200x24' ardupilot-sitl || bad=1
+          else
+            hdiutil attach -quiet -nobrowse -mountpoint /tmp/dmg dist/*.dmg
+            cp -R "/tmp/dmg/ArduPilot SITL.app" /Applications/
+            hdiutil detach -quiet /tmp/dmg
+            cd /
+            try_out "/Applications/ArduPilot SITL.app/Contents/MacOS/ArduPilot SITL" || bad=1
+          fi
+          cat "$HOME/check.txt" "$HOME/check.txt.crash"
+          [[ -z ${bad:-} ]]
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
+            dist/*.dmg
+          if-no-files-found: error
+
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: [windows, unix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+
       - name: Update the "latest" release
-        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
-          $sha = '${{ github.sha }}'
-          $repo = '${{ github.repository }}'
-          $subject = ("$env:COMMIT_MESSAGE" -split "`n")[0]
-          $built = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm') + ' UTC'
-          $notes = @(
-            "Windows installer for the GUI and the bundled Copter and Plane SITL, rebuilt from ``main`` on every push."
-            ''
-            "**[Download ArduPilot-SITL-Setup.exe](https://github.com/$repo/releases/latest/download/ArduPilot-SITL-Setup.exe)**"
-            ''
-            "Version 1.0.${{ github.run_number }}, built $built from [$($sha.Substring(0, 7))](https://github.com/$repo/commit/$sha)$(if ($subject) { ": $subject" })"
-            ''
-            'Installs for your user, without admin rights or Python, with a Start menu entry. The installer is not code-signed, so Windows SmartScreen may stop it: choose **More info**, then **Run anyway**.'
-          ) -join "`n"
+          sha='${{ github.sha }}'; repo='${{ github.repository }}'
+          get="https://github.com/$repo/releases/latest/download"
+          subject="$(head -n 1 <<< "$COMMIT_MESSAGE")"
+          cat > notes.md <<NOTES
+          The GUI and the Copter and Plane SITL, rebuilt from \`main\` on every push. No Python needed.
 
-          git tag -f latest $sha
+          | | |
+          |---|---|
+          | **Windows** 10, 11 | [ArduPilot-SITL-Setup.exe]($get/ArduPilot-SITL-Setup.exe) |
+          | **macOS**, Apple silicon | [ArduPilot-SITL-macOS-arm64.dmg]($get/ArduPilot-SITL-macOS-arm64.dmg) |
+          | **macOS**, Intel | [ArduPilot-SITL-macOS-x86_64.dmg]($get/ArduPilot-SITL-macOS-x86_64.dmg) |
+          | **Ubuntu** 22.04 or later, **Debian** 12 or later (x86-64) | [ArduPilot-SITL-Linux-x86_64.deb]($get/ArduPilot-SITL-Linux-x86_64.deb) |
+          | Other **Linux** (x86-64) | [ArduPilot-SITL-Linux-x86_64.tar.gz]($get/ArduPilot-SITL-Linux-x86_64.tar.gz) |
+
+          Version $VERSION, built $(date -u '+%Y-%m-%d %H:%M') UTC from [${sha:0:7}](https://github.com/$repo/commit/$sha)${subject:+: $subject}
+
+          They are not signed with a paid certificate, so Windows and macOS ask first. **Windows:** in SmartScreen, **More info**, then **Run anyway**. **macOS:** drag the app to Applications and open it; when macOS refuses, open System Settings, **Privacy & Security**, and choose **Open Anyway**.
+          NOTES
+          sed -i 's/^          //' notes.md
+          ls -l files
+
+          git tag -f latest "$sha"
           git push -f origin refs/tags/latest
-
-          gh release view latest --json tagName *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload latest dist/ArduPilot-SITL-Setup.exe --clobber
-            gh release edit latest --title 'ArduPilot SITL for Windows (latest)' --notes $notes --latest
-          } else {
-            gh release create latest dist/ArduPilot-SITL-Setup.exe --title 'ArduPilot SITL for Windows (latest)' --notes $notes --latest
-          }
+          title='ArduPilot SITL (latest)'
+          if gh release view latest --json tagName > /dev/null 2>&1; then
+            gh release upload latest files/* --clobber
+            gh release edit latest --title "$title" --notes-file notes.md --latest
+          else
+            gh release create latest files/* --title "$title" --notes-file notes.md --latest
+          fi

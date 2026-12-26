@@ -1,13 +1,31 @@
 <img src="assets/icon.png" width="112" align="right" alt="">
 
-# ArduPilot SITL (prebuilt, Windows + Linux)
+# ArduPilot SITL (prebuilt, Windows + Linux + macOS)
 
-Run ArduPilot Copter or Plane SITL without building anything: clone, run one script, connect a GCS.
+Run ArduPilot Copter or Plane SITL without building anything: install the app, or clone and run one script, and
+connect a GCS.
 
-**Windows installer: [ArduPilot-SITL-Setup.exe](https://github.com/MohammadAdib/ardupilot-sitl/releases/latest/download/ArduPilot-SITL-Setup.exe)**,
-rebuilt from `main` on every push. It installs the [GUI](#gui) and the Copter and Plane SITL for your user, with a
-Start menu entry, and needs neither admin rights nor Python. The installer isn't code-signed, so Windows SmartScreen
-may stop it: choose **More info**, then **Run anyway**.
+## Install
+
+| | |
+|---|---|
+| **Windows** 10, 11 | [ArduPilot-SITL-Setup.exe](https://github.com/MohammadAdib/ardupilot-sitl/releases/latest/download/ArduPilot-SITL-Setup.exe) |
+| **macOS** 14 or later, Apple silicon | [ArduPilot-SITL-macOS-arm64.dmg](https://github.com/MohammadAdib/ardupilot-sitl/releases/latest/download/ArduPilot-SITL-macOS-arm64.dmg) |
+| **macOS** 14 or later, Intel | [ArduPilot-SITL-macOS-x86_64.dmg](https://github.com/MohammadAdib/ardupilot-sitl/releases/latest/download/ArduPilot-SITL-macOS-x86_64.dmg) |
+| **Ubuntu** 22.04 or later, **Debian** 12 or later (x86-64) | [ArduPilot-SITL-Linux-x86_64.deb](https://github.com/MohammadAdib/ardupilot-sitl/releases/latest/download/ArduPilot-SITL-Linux-x86_64.deb) |
+| Other **Linux** (x86-64) | [ArduPilot-SITL-Linux-x86_64.tar.gz](https://github.com/MohammadAdib/ardupilot-sitl/releases/latest/download/ArduPilot-SITL-Linux-x86_64.tar.gz) |
+
+Each has the [GUI](#gui) and the Copter and Plane SITL, all from the same ArduPilot commit, needs no Python, and is
+rebuilt from `main` on every push.
+
+- **Windows**: installs for your user, without admin rights, with a Start menu entry. It isn't code-signed, so
+  SmartScreen may stop it: choose **More info**, then **Run anyway**.
+- **macOS**: drag the app to Applications and open it. It isn't signed with an Apple developer certificate, so macOS
+  refuses the first time: open System Settings, **Privacy & Security**, and choose **Open Anyway**.
+- **Linux**: `sudo apt install ./ArduPilot-SITL-Linux-x86_64.deb`, then **ArduPilot SITL** in the applications menu or
+  `ardupilot-sitl`. Or unpack the `.tar.gz` anywhere and run `ardupilot-sitl` in it.
+
+## From a clone
 
 - **Windows**: `sitl.ps1` runs the bundled official Cygwin SITL builds from
   `firmware.ardupilot.org/Tools/MissionPlanner/sitl/{CopterStable,PlaneStable}`
@@ -18,6 +36,8 @@ may stop it: choose **More info**, then **Run anyway**.
 - **Raspberry Pi 5 / 64-bit ARM Linux**: there is no official prebuilt, so `sitl.sh` builds the binary from
   ArduPilot source on first run, at the same commit as the Windows binaries (one-time, roughly 15-60 min
   depending on the board). Needs `sudo apt install git python3 python3-venv g++ make`.
+- **macOS**: no official prebuilt either; `sitl.sh` builds it in the same way, in a few minutes. Needs Xcode's
+  command line tools (`xcode-select --install`).
 
 Both scripts use the same default params (`copter/copter.parm`, `plane/plane.parm`), ports and run directories.
 
@@ -57,17 +77,17 @@ cd ardupilot-sitl
 
 ![SITL GUI: two planes climbing out of Apollo XI in varying wind, the camera of one in the corner of the map](docs/sitl-gui.png)
 
-On Windows, the [installer](https://github.com/MohammadAdib/ardupilot-sitl/releases/latest/download/ArduPilot-SITL-Setup.exe)
-is the quickest way to get it. From a clone:
+The [installers](#install) are the quickest way to get it. From a clone:
 
 ```bash
 .\sitl.ps1               # Windows: either launcher, run with no arguments, opens the GUI
-./sitl.sh                # Linux
+./sitl.sh                # Linux, macOS
 ```
 
 Run with no arguments, the launchers first install what the GUI needs and is missing: Python 3 (Windows, with
 `winget`) or python3 and python3-tk (Linux, with apt, dnf, pacman or zypper), plus Pillow for faster satellite
-tiles, and numpy, moderngl and PyAV for the [camera](#camera). The GUI itself is `sitl_gui.py` (`py sitl_gui.py` /
+tiles, and numpy, moderngl and PyAV for the [camera](#camera). On macOS install those yourself (`brew install
+python-tk`, and the packages below). The GUI itself is `sitl_gui.py` (`py sitl_gui.py` /
 `python3 sitl_gui.py`), with `sitl_ui.py` and `sitl_net.py` beside it; it uses only Python 3.8+ with tkinter, and
 Pillow when it's there. Only its camera (`sitl_video.py`) needs the other packages:
 `pip install numpy moderngl av pillow`.
@@ -87,8 +107,8 @@ for fold by themselves, and open again when there is. Rest the pointer on a cont
   the window stops only the vehicles it started
 - finds every SITL instance on the machine however it was started (instances 0-99, through SERIAL2 TCP `5763+10N`,
   so a GCS can still use 5760 and UDP 14550) and shows them on a map with heading, trail and home, plus a list
-  with mode, armed state, altitude, speed, battery and GPS; click a vehicle in either to select it, Ctrl- or
-  Shift-click for several
+  with mode, armed state, altitude, speed, battery and GPS; click a vehicle in either to select it, Ctrl-
+  (on a Mac, Command-) or Shift-click for several
 - while no vehicle is running, shows the **Home** you pick on the map (a name from the list, or coordinates typed
   and entered); the first vehicle to appear takes the map to itself
 - sends mode changes, arm/disarm and a one-click takeoff to the selected vehicles (copter: GUIDED, arm, takeoff;
@@ -147,6 +167,7 @@ Notes:
 
 - It needs graphics with OpenGL 3.3, and while it is on takes about 600 MB of memory and half a processor core
   (720p at 30 FPS; more at 1080p and at higher rates). Nothing of it is loaded until the first **Start camera**.
+  Without a graphics card (in a virtual machine, say) it draws a coarser picture, a few times a second at best.
 - The camera's height is the vehicle's height above home on top of the map's height at home, and it is kept above
   the ground it shows. SITL's own ground is level, at home's height, unless a GCS supplies it terrain data: a
   vehicle flown at a hill skims up its slope in the video instead of hitting it.
@@ -157,7 +178,7 @@ Notes:
 
 ## Options
 
-| Windows | Linux | Default | |
+| Windows | Linux, macOS | Default | |
 |---|---|---|---|
 | `copter` / `plane` | `copter` / `plane` | plane | the vehicle, first; with no arguments at all, the GUI opens instead |
 | `-Model` | `--model` | `quad` / `plane` | any SITL model, e.g. `hexa`, `octa`, `quadplane` |
@@ -174,7 +195,8 @@ Notes:
 | `-ExtraArgs a,b` | `-- a b` | | passed straight to the SITL binary |
 | | `--bin PATH` | downloaded binary | use your own build, e.g. `ardupilot/build/sitl/bin/arducopter` |
 | | `--update` | | re-download the Linux binary |
-| | `--build` | | build the Linux binary from source (automatic on aarch64) |
+| | `--build` | | build the binary from source (automatic on aarch64 and macOS) |
+| | `--fetch-only` | | only download or build the binary, then exit |
 
 ## Swarms
 
@@ -214,9 +236,13 @@ Named locations are resolved by the scripts themselves: the binary only reads th
 - `sitl.sh` also accepts the `sitl.ps1` spellings (`-Home`, `-Speedup`, `-WaitForGcs`, ...).
 - Inside WSL, use `sitl.sh` (native Linux build); from Windows itself, use `sitl.ps1`.
 - Every push to `main` runs `.github/workflows/release.yml`: it tests the GUI (`python tests/test_gui.py`, which needs
-  no SITL and leaves running ones alone); then PyInstaller turns `sitl_gui.py`, the modules beside it and
-  the libraries the camera needs into an .exe, Inno Setup
-  (`installer/ardupilot-sitl.iss`) packs it with the SITL builds, and the one `latest` release gets the new installer
-  (its tag moves to the new commit, so the download link never changes). The installed app keeps SITL's `runN`
-  folders and the map cache in its own folder, `%LOCALAPPDATA%\Programs\ArduPilot SITL`; uninstalling removes them.
+  no SITL and leaves running ones alone) on Windows, Linux and macOS; PyInstaller turns `sitl_gui.py`, the modules
+  beside it and the libraries the camera needs into a program; and Inno Setup (`installer/ardupilot-sitl.iss`) or
+  `installer/package.sh` packs it with the SITL builds, which for Linux and macOS are built there at the commit of the
+  bundled Windows ones. Each result is installed and tried out (`sitl_check.py`: a plane is started, shown on the
+  map and stopped, and its camera streamed), and if all pass, the one `latest` release gets them (its tag moves to the
+  new commit, so the download links never change).
+- The installed app keeps SITL's `runN` folders and the map cache in `%LOCALAPPDATA%\Programs\ArduPilot SITL` on Windows
+  (its own folder; uninstalling removes them), `~/Library/Application Support/ArduPilot SITL` on macOS and
+  `~/.local/share/ardupilot-sitl` on Linux. `SITL_DATA` names another folder, for `sitl.sh` as well.
 - The icon is drawn by `assets/make_icon.py` (needs Pillow), which writes `assets/icon.png` and `assets/icon.ico`.
