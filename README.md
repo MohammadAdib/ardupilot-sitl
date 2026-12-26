@@ -75,7 +75,7 @@ cd ardupilot-sitl
 
 ## GUI
 
-![SITL GUI: two planes climbing out of Apollo XI in varying wind, the camera of one in the corner of the map](docs/sitl-gui.png)
+![SITL GUI: two planes climbing out of Apollo XI in varying wind, the camera of one in the corner of the map](docs/sitl-gui.webp)
 
 The [installers](#install) are the quickest way to get it. From a clone:
 
@@ -139,7 +139,7 @@ Notes:
 
 ## Camera
 
-![What the camera streams: digital 1080p into the sun and over mountains, analog 480p at noise 0, 40 and 80](docs/sitl-camera.jpg)
+![What the camera streams: digital 1080p into the sun and over mountains, analog 480p at noise 0, 40 and 80](docs/sitl-camera.webp)
 
 **Start camera** in the GUI puts a camera in a vehicle's nose and serves what it sees as video, at
 `rtsp://127.0.0.1:8554/video`: H.264, at 30 FPS unless you choose another rate. Give that address to a GCS's video
