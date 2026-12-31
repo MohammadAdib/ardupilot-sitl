@@ -117,15 +117,18 @@ RX = {k: (crc, fmt, names.split(), struct.calcsize(fmt)) for k, (crc, fmt, names
 
 MAV_CMD_NAV_TAKEOFF = 22
 MAV_CMD_DO_SET_MODE = 176
+MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN = 246
 MAV_CMD_COMPONENT_ARM_DISARM = 400
 MAV_CMD_SET_MESSAGE_INTERVAL = 511
-CMD_NAMES = {22: 'Takeoff', 176: 'Set mode', 400: 'Arm/disarm', 511: 'Set message interval'}
+CMD_NAMES = {22: 'Takeoff', 176: 'Set mode', 246: 'Restart', 400: 'Arm/disarm', 511: 'Set message interval'}
 MAV_RESULTS = ('accepted', 'temporarily rejected', 'denied', 'unsupported', 'failed', 'in progress', 'cancelled')
 STREAMS = {33: 5, 1: 1, 24: 1, 242: 0.5}   # telemetry asked of each vehicle: msgid -> Hz
 # ... and of the one the camera is on, attitude (30) and position (33) for every picture. A vehicle refuses a rate
 # above 0.8 of its loop rate (a plane's is 50 Hz) and keeps the last it accepted, so the rates are asked for in turn.
 CAMERA_RATES = (20, 40)
 GCS_SYSID, GCS_COMPID = 255, 190
+# What a vehicle sends over UDP it sends on its SERIAL1, as long as that port speaks MAVLink (1, 2, or 43: high latency).
+UDP_PORT_PARAM, MAVLINK_PROTOCOLS = 'SERIAL1_PROTOCOL', (1, 2, 43)
 
 COPTER_MODES = {
     0: 'STABILIZE', 1: 'ACRO', 2: 'ALT_HOLD', 3: 'AUTO', 4: 'GUIDED', 5: 'LOITER', 6: 'RTL', 7: 'CIRCLE',
@@ -228,6 +231,9 @@ class Vehicle:
         self.fix = self.sats = 0
         self.home = None
         self.trail = collections.deque(maxlen=1500)
+        self.udp_boot = self.udp_now = None    # UDP_PORT_PARAM as it started with, which is what counts, and as it is set
+        self.udp_asked = 0.0                   # when it was last asked for
+        self.udp_quiet = False                 # nothing to say about it: being put right, or dismissed
 
     @property
     def is_plane(self):
@@ -327,6 +333,10 @@ class Link(threading.Thread):
             name = f['param_id'].split(b'\0', 1)[0].decode('ascii', 'replace')
             if name.startswith('SIM_WIND'):
                 self.fleet.events.put(('param', self.inst, name, f['param_value']))
+            elif name == UDP_PORT_PARAM:
+                v.udp_now = int(f['param_value'])
+                if v.udp_boot is None:
+                    v.udp_boot = v.udp_now
         elif msgid == 253:
             text = f['text'].split(b'\0', 1)[0].decode('ascii', 'replace')
             self.fleet.events.put(('text', self.inst, f['severity'], text))
@@ -402,6 +412,26 @@ class Link(threading.Thread):
         if not v.is_plane:
             self.command(MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, alt)
         note('taking off to %g m' % alt)
+
+    def fix_udp(self):
+        """Sets the port it sends UDP on back to MAVLink and restarts it, which is when that takes effect. Armed, it
+        would refuse to restart, and is left flying. Runs on its own thread."""
+        v = self.vehicle
+
+        def note(text, tag=''):
+            self.fleet.events.put(('note', self.inst, text, tag))
+        v.udp_quiet = True
+        self.set_param(UDP_PORT_PARAM, 2)
+        if not wait_for(lambda: v.udp_now in MAVLINK_PROTOCOLS, 3):
+            note('did not take %s' % UDP_PORT_PARAM, 'err')
+        elif v.armed:
+            note('set to send to ground stations, but only from its next start, as it is armed: disarm it and press '
+                 'Fix and restart again', 'warn')
+        else:
+            time.sleep(1)                  # for the setting to reach its eeprom file
+            self.command(MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, 1)
+            time.sleep(8)                  # by then this link is history, and the vehicle has a new one
+        v.udp_quiet = False
 
 
 def ou_step(x, dt, tau, sd):
@@ -534,8 +564,10 @@ class Fleet:
 class Launch:
     """One sitl.ps1 / sitl.sh run started from the GUI."""
 
-    def __init__(self, proc, label, insts):
+    def __init__(self, proc, label, insts, tcp=None, udp=True):
         self.proc, self.label, self.insts = proc, label, insts
+        self.tcp = tcp or {}   # {instance: its TCP port for a GCS}
+        self.udp = udp         # they are to send MAVLink over UDP
         self.stopped = False   # stopped on purpose: its exit isn't an error
         self.killed = set()    # its vehicles stopped one by one
 
@@ -633,14 +665,30 @@ def working_folder(pid):
 INSTANCE_ARG = re.compile(r'(?:^|\s)(?:-I|--instance)[\s=]+(\d+)(?=\s|$)')
 
 
-def sitl_pids(inst):
-    """PIDs of the SITL process of instance inst that sitl.ps1 / sitl.sh started from this folder.
+def port_owners():
+    """{port: PIDs} of the TCP ports programs listen or are connected on, on Windows."""
+    owners = {}
+    out = subprocess.run(['netstat', '-ano', '-p', 'tcp'], capture_output=True, text=True, errors='replace', timeout=30,
+                         creationflags=subprocess.CREATE_NO_WINDOW).stdout
+    for line in out.splitlines():
+        parts = line.split()               # protocol, own address, the other's, state (in Windows' language), PID
+        if len(parts) >= 5 and parts[0] == 'TCP' and parts[-1].isdigit():
+            port = parts[1].rpartition(':')[2]
+            owners.setdefault(int(port), set()).add(int(parts[-1]))
+    return owners
+
+
+def sitl_pids(insts):
+    """{instance: PIDs} of the SITL processes of these instances that sitl.ps1 / sitl.sh started from this folder.
 
     Other simulators on the machine (another copy of SITL, a GCS's own) never match: on Windows
     the binary must be this folder's, elsewhere the process must run in our runN folder.
     """
-    pids = []
+    pids = {inst: [] for inst in insts}
     if IS_WIN:
+        # A vehicle that restarts (as a GCS may ask of it) goes on as a new process there, with no arguments to tell
+        # its instance by and, from the second time on, no living parent. It is known by the port this GUI talks to.
+        owners = port_owners()
         query = ("Get-CimInstance Win32_Process -Filter \"Name='ArduCopter.exe' or Name='ArduPlane.exe'\" | "
                  "ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.ExecutablePath, $_.CommandLine }")
         out = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', query],
@@ -649,28 +697,31 @@ def sitl_pids(inst):
         here = os.path.normcase(os.path.join(ROOT, ''))
         for line in out.splitlines():
             pid, exe, cmd = (line.split('|', 2) + ['', ''])[:3]
+            if not pid.isdigit() or not os.path.normcase(exe).startswith(here):
+                continue
             m = INSTANCE_ARG.search(cmd)
-            if pid.isdigit() and m and int(m.group(1)) == inst and os.path.normcase(exe).startswith(here):
-                pids.append(int(pid))
+            for inst in pids:
+                if int(m.group(1)) == inst if m else int(pid) in owners.get(SERIAL2_PORT + 10 * inst, ()):
+                    pids[inst].append(int(pid))
     else:
-        run_dirs = {os.path.realpath(os.path.join(DATA, v, 'run%d' % inst)) for v in ('copter', 'plane')}
         for pid, cmd in unix_processes():
             m = INSTANCE_ARG.search(cmd)
-            if (m and int(m.group(1)) == inst and SITL_PATH.match(cmd)
-                    and os.path.realpath(working_folder(pid)) in run_dirs):
-                pids.append(pid)
+            inst = int(m.group(1)) if m else None
+            if (inst in pids and SITL_PATH.match(cmd) and os.path.realpath(working_folder(pid)) in
+                    {os.path.realpath(os.path.join(DATA, v, 'run%d' % inst)) for v in ('copter', 'plane')}):
+                pids[inst].append(pid)
     return pids
 
 
-def stop_sitl(inst):
-    """Ends one SITL vehicle (not its launch: a swarm's other vehicles keep running). Returns the PIDs ended."""
-    pids = sitl_pids(inst)
-    for pid in pids:
+def stop_sitl(insts):
+    """Ends these SITL vehicles (not their launch: a swarm's others keep running). Returns {instance: PIDs ended}."""
+    found = sitl_pids(insts)
+    for pid in (pid for pids in found.values() for pid in pids):
         try:
             os.kill(pid, signal.SIGTERM)    # on Windows: TerminateProcess
         except OSError:
             pass
-    return pids
+    return found
 
 
 # ArduPilot SITL binaries (on Windows with .exe and capitals, e.g. ArduCopter.exe).
@@ -1720,7 +1771,10 @@ class App:
         self.fleet = Fleet(self.events)
         self.launches = []
         self.stopping_all = False
-        self.fresh = None     # Instance / TCP fields as they were before this round of launches
+        self.first_inst, self.first_tcp = 0, 'auto'     # the Instance and TCP fields as the user last set them ...
+        self.offered = None   # ... and both as next_instance has set them since; None before the first Start
+        self.silent = []      # vehicles started here that send ground stations nothing, though they should
+        self.fixed = set()    # and those being put right
         self.selected = set()
         self.last = {}
         self.wind = Wind()
@@ -1818,7 +1872,7 @@ class App:
         labeled(launch, 'Instance', lambda f: ttk.Spinbox(f, from_=0, to=MAX_INSTANCES - 1, textvariable=self.v_inst,
                                                           width=4),
                 help='The number of the first vehicle started. It sets the vehicle\'s ports and its run folder, and '
-                     'moves on by itself after each Start.', **how)
+                     'moves on by itself to the next free one.', **how)
         # Where a GCS reaches the vehicles started here (the GUI itself uses SERIAL2, 5763+10N).
         self.v_tcp = tk.StringVar(value='auto')
         labeled(launch, 'GCS TCP port', lambda f: ttk.Combobox(f, textvariable=self.v_tcp, width=7,
@@ -1836,6 +1890,23 @@ class App:
         tip(launch.add(ttk.Checkbutton(launch, text='Write logs', variable=self.v_log), **how),
             'Writes dataflash logs (.BIN) to the run folder. Off by default: they grow by tens of MB a flight.')
         self.option_items = [it['w'] for it in launch.items if not it['shown']]
+
+        # ---- what is wrong, and a way out of it: there only while something is (see watch_udp)
+        self.notice = ttk.Frame(root, padding=(px(12), 0, px(12), px(8)))
+        row = ui.Flow(self.notice, gap=px(10), rowgap=px(2))
+        row.pack(fill='x')
+        self.notice_text = row.add(ttk.Label(row, style='Warn.TLabel'))
+        self.notice_why = row.add(ttk.Label(row, style='Dim.TLabel'))
+        self.fix_btn = row.add(ttk.Button(row, text='Fix and restart', command=self.fix_udp), right=True)
+        self.dismiss_btn = row.add(ttk.Button(row, text='Dismiss', style='Ghost.TButton', command=self.dismiss_udp),
+                                   right=True)
+        self.notice_row = row
+        for w in (self.notice_text, self.notice_why):
+            tip(w, 'A parameter saved earlier, SERIAL1_PROTOCOL, has the port that sends MAVLink over UDP do something '
+                   'else, so a ground station that waits for the vehicle there hears nothing. The TCP port and this '
+                   'window are not affected.')
+        tip(self.fix_btn, 'Sets SERIAL1_PROTOCOL back to 2 (MAVLink) and restarts the vehicle, on the ground at Home. '
+                          'Its other parameters stay. A vehicle that is armed is left flying.')
 
         # ---- the map, and the panel beside or under it
         self.split = ui.Split(root, s, self.plan)
@@ -2151,6 +2222,32 @@ class App:
                 busy |= L.insts - L.killed
         return busy
 
+    def next_instance(self):
+        """Keeps the Instance field, and a TCP port that was typed in, at the first free one from where the user set
+        it: a Start after a vehicle was stopped takes its place, and so its ports, which are the ones a ground
+        station waits on. Fields the user has changed since the last Start are left alone."""
+        fields = (self.v_inst.get(), self.v_tcp.get())
+        if self.offered is None or fields != self.offered or self.stopping_all:
+            return
+        try:
+            swarm = max(1, int(self.v_swarm.get()))
+        except ValueError:                 # being typed
+            return
+        busy = self.busy_instances()
+        inst = next((i for i in range(self.first_inst, MAX_INSTANCES - swarm + 1)
+                     if not busy & set(range(i, i + swarm))), None)
+        tcp = self.first_tcp
+        if tcp.isdigit():
+            held = {port for L in self.launches if L.running for i, port in L.tcp.items() if i not in L.killed}
+            tcp = next((str(p) for p in range(int(tcp), 65536 - 10 * (swarm - 1), 10)
+                        if not held & set(range(p, p + 10 * swarm, 10))), None)
+        if inst is None or tcp is None:
+            return
+        self.offered = (str(inst), tcp)
+        if fields != self.offered:
+            self.v_inst.set(self.offered[0])
+            self.v_tcp.set(self.offered[1])
+
     def start(self):
         if self.stopping_all:
             return
@@ -2196,16 +2293,18 @@ class App:
             messagebox.showerror('ArduPilot SITL', 'Could not start %s:\n%s' % (cmd[0], e), parent=self.root)
             return
         label = '%s #%d' % (vehicle, inst) if swarm == 1 else '%s x%d #%d-%d' % (vehicle, swarm, inst, inst + swarm - 1)
-        L = Launch(proc, label, set(range(inst, inst + swarm)))
+        ports = {inst + k: (int(tcp) if tcp else 5760 + 10 * inst) + 10 * k for k in range(swarm)}
+        L = Launch(proc, label, set(ports), ports, udp != 'off')
         self.launches.append(L)
         threading.Thread(target=self._pump, args=(L,), daemon=True).start()
         self.append(self.out, '[%s] %s' % (label, subprocess.list2cmdline(cmd)), 'dim')
         self.msg('started %s' % label, 'dim')
-        if self.fresh is None:        # Stop all puts the fields back to these, so Start repeats the same launch
-            self.fresh = fields
-        self.v_inst.set(str(inst + swarm))
-        if tcp:                       # next launch: the ports after these, not the same ones
-            self.v_tcp.set(str(int(tcp) + 10 * swarm))
+        was, self.offered = self.offered or (None, None), fields
+        if fields[0] != was[0]:       # the user's own: with nothing running the fields come back to these
+            self.first_inst = int(fields[0])
+        if fields[1] != was[1]:
+            self.first_tcp = fields[1].strip()
+        self.next_instance()
         self.map.autofit, self.map.fit_count = True, -1
 
     def port_settings(self, swarm):
@@ -2283,11 +2382,8 @@ class App:
             self.msg("%d SITL process%s could not be stopped (PID %s): another user's, or one that needs admin "
                      'rights to end.' % (len(left), '' if len(left) == 1 else 'es', ', '.join(str(p) for p, _ in left)),
                      'err')
-        if self.fresh:
-            self.v_inst.set(self.fresh[0])
-            self.v_tcp.set(self.fresh[1])
-            self.fresh = None
         self.stopping_all = False
+        self.next_instance()
         self.start_btn.configure(state='normal')
         self.stop_btn.configure(state='normal')
 
@@ -2299,6 +2395,11 @@ class App:
                 kill_tree(L.proc)
             else:
                 threading.Thread(target=kill_tree, args=(L.proc,), daemon=True).start()
+        if wait and running:              # and those that have restarted, which are in no launch's tree any more
+            try:
+                stop_sitl(set().union(*(L.insts - L.killed for L in running)))
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     def on_close(self):
         self.fleet.stopping = True
@@ -2378,16 +2479,76 @@ class App:
         threading.Thread(target=self._stop_vehicles, args=(insts,), daemon=True).start()
 
     def _stop_vehicles(self, insts):
+        try:
+            ended = stop_sitl(insts)
+        except (OSError, subprocess.SubprocessError):
+            ended = {}
         for inst in insts:
-            try:
-                ended = stop_sitl(inst)
-            except (OSError, subprocess.SubprocessError):
-                ended = []
-            if ended:
+            if ended.get(inst):
                 self.events.put(('note', inst, 'stopped', 'dim'))
             else:
                 self.events.put(('note', inst, "not stopped: it wasn't started from this folder "
                                                '(another program runs it?)', 'warn'))
+
+    # vehicles no ground station hears
+    def watch_udp(self):
+        """Looks whether the vehicles started here send what they are to over UDP. A parameter saved in an earlier
+        flight can have that port do something else, and all then looks well in this window, which has its own port,
+        while a ground station finds nothing. The notice above the map says so and offers to put it right."""
+        udp = set().union(*(L.insts - L.killed for L in self.launches if L.udp and L.running))
+        silent, ask, back, now = {}, [], [], time.time()          # silent: {instance: what the port is set to}
+        with self.fleet.lock:
+            for inst, link in sorted(self.fleet.links.items()):
+                v = link.vehicle
+                if inst not in udp or v.sysid is None:
+                    continue
+                if v.udp_boot is None:
+                    if now - v.udp_asked > 3:
+                        v.udp_asked = now
+                        ask.append(link)
+                elif v.udp_boot not in MAVLINK_PROTOCOLS:
+                    if not v.udp_quiet:
+                        silent[inst] = v.udp_boot
+                elif inst in self.fixed:
+                    self.fixed.discard(inst)
+                    back.append(inst)
+        for link in ask:
+            link.request_param(UDP_PORT_PARAM)
+        for inst in back:
+            self.msg('#%d sends to ground stations over UDP again' % inst)
+        if list(silent) == self.silent:
+            return
+        for inst, protocol in silent.items():
+            if inst not in self.silent:
+                self.msg("#%d isn't sending to ground stations: its UDP port is not set to MAVLink (%s, saved earlier, "
+                         'is %d). Fix and restart, above the map, puts that right.'
+                         % (inst, UDP_PORT_PARAM, protocol), 'warn')
+        self.silent = list(silent)
+        if not silent:
+            self.notice.pack_forget()
+            return
+        one = len(silent) == 1
+        who = ', '.join('#%d' % i for i in silent) if len(silent) <= 4 else '%d vehicles' % len(silent)
+        self.notice_text.configure(text="%s %s sending to ground stations" % (who, "isn't" if one else "aren't"))
+        self.notice_why.configure(text='%s UDP port is not set to MAVLink' % ('Its' if one else 'Their'))
+        self.notice.pack(fill='x', before=self.split)
+        self.notice_row.after_idle(self.notice_row.arrange)
+
+    def silent_links(self):
+        with self.fleet.lock:
+            return [self.fleet.links[i] for i in self.silent if i in self.fleet.links]
+
+    def fix_udp(self):
+        for link in self.silent_links():
+            self.fixed.add(link.inst)
+            link.vehicle.udp_quiet = True
+            threading.Thread(target=link.fix_udp, daemon=True).start()
+        self.watch_udp()
+
+    def dismiss_udp(self):
+        for link in self.silent_links():
+            link.vehicle.udp_quiet = True
+        self.watch_udp()
 
     def popup_menu(self, e):
         n = len(self.roster.chosen)
@@ -2620,6 +2781,8 @@ class App:
                 self.map.dirty = True
             snaps = self.snapshot()
             self.last = {v.inst: v for v in snaps}
+            self.next_instance()
+            self.watch_udp()
             self.update_status(snaps)
             self.map.update(snaps, self.selected)
             self.update_camera(snaps)

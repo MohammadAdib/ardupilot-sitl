@@ -101,7 +101,11 @@ for fold by themselves, and open again when there is. Rest the pointer on a cont
 - starts copter/plane vehicles and swarms (**Count**) through `sitl.ps1` / `sitl.sh`, with the same options as the
   command line, after checking no other program holds a port they need; **Options** has the less common ones: spacing,
   speedup, instance, the ports a GCS uses (**GCS TCP port**, **UDP out**), **Reset parameters** (`-Wipe`) and
-  **Write logs** (`-Log`)
+  **Write logs** (`-Log`). **Instance** moves on to the next free one by itself, so a vehicle started after another was
+  stopped takes its place and its ports
+- says so when a vehicle it started isn't sending to ground stations because a parameter saved earlier
+  (`SERIAL1_PROTOCOL`) has its UDP port do something other than MAVLink; **Fix and restart** sets it back and restarts
+  the vehicle, leaving its other parameters alone
 - **Stop all** ends every SITL process on the computer, whoever started it (an earlier session, the command line,
   other programs), and waits until they are gone, so the next **Start** finds every instance and port free; closing
   the window stops only the vehicles it started

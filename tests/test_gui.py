@@ -5,6 +5,7 @@ Vehicles are made up and nothing is downloaded: no SITL is needed, and none that
 touched. On Windows the window is drawn without being shown. CI runs this before it builds the installer.
 """
 
+import io
 import itertools
 import math
 import os
@@ -72,6 +73,14 @@ class Window:
         root.deiconify()
         self.size(1440, 880)
 
+    def launch(self, insts, **kw):
+        """A launch from this window of these instances, as far as the window can tell."""
+        class Proc:
+            code, pid, poll = None, 0, lambda self: self.code
+        L = g.Launch(Proc(), 'made up', set(insts), {i: 5760 + 10 * i for i in insts}, **kw)
+        self.app.launches.append(L)
+        return L
+
     def settle(self, seconds=0.3):
         end = time.time() + seconds
         while time.time() < end:
@@ -97,6 +106,7 @@ class Window:
 
     def close(self):
         self.app.fleet.links.clear()
+        self.app.launches.clear()
         self.app.on_close()
 
     def problems(self):
@@ -117,7 +127,7 @@ class Window:
                 if w.winfo_width() < w.winfo_reqwidth() - 1:
                     out.append('a %s is squeezed' % w.winfo_class())
             inside(f, self.root, 'a row')
-        for w in (app.start_btn, app.stop_btn, app.select_all_btn):
+        for w in (app.start_btn, app.stop_btn, app.select_all_btn) + ((app.fix_btn, app.dismiss_btn) if app.silent else ()):
             inside(w, self.root, w.cget('text'))
         for w in app.order_widgets:
             inside(w, app.col_a, 'a command')
@@ -147,6 +157,7 @@ class Layout(unittest.TestCase):
         app = win.app
         app.v_wspd.set('5')
         app.apply_wind()                       # the wind shows on the map
+        win.launch(range(21, 26))
         for w, h in SIZES:
             win.size(w, h)
             for options, mode, chosen in itertools.product((False, True), ('Digital 720p', 'Analog 480p'), (False, True)):
@@ -158,6 +169,19 @@ class Layout(unittest.TestCase):
                 win.settle(0.15)
                 with self.subTest(size=(w, h), options=options, mode=mode, chosen=chosen):
                     self.assertEqual(win.problems(), [])
+            for silent, options in ((1, True), (5, True), (5, False)):      # and with the notice that some send no UDP
+                if app.options_open != options:
+                    app.toggle_options()
+                for n, link in enumerate(app.fleet.links.values()):
+                    link.vehicle.udp_boot = 35 if n < silent else 2
+                app.watch_udp()
+                win.settle(0.15)
+                with self.subTest(size=(w, h), options=options, silent=silent):
+                    self.assertTrue(app.notice.winfo_viewable())
+                    self.assertEqual(win.problems(), [])
+            for link in app.fleet.links.values():
+                link.vehicle.udp_boot = 2
+            app.watch_udp()
 
     def test_100_percent(self):
         self.check(1.0)
@@ -212,6 +236,85 @@ class Use(unittest.TestCase):
         self.win.settle()
         self.assertEqual(calls, [(22, 'set_mode', 'RTL'), (22, 'command', 400, 1), (22, 'command', 400, 0),
                                  (22, 'takeoff', 55.0)])
+
+    def test_silent_vehicles(self):
+        win, app, calls = self.win, self.app, self.win.calls
+        links = app.fleet.links
+        L = win.launch((21, 22, 23))
+        win.launch((24,), udp=False)
+        del calls[:]
+        win.settle()
+        ask = 'request_param', g.UDP_PORT_PARAM
+        self.assertEqual(sorted(calls), [(i,) + ask for i in (21, 22, 23)])     # those with UDP that were started here
+        for i, protocol in ((21, 2), (22, 35), (23, 5), (24, 35), (25, 35)):
+            links[i].vehicle.udp_boot = protocol
+        win.settle()
+        self.assertEqual((app.silent, app.notice_text.cget('text')), ([22, 23], "#22, #23 aren't sending to ground stations"))
+        self.assertIn('#22', app.msgs.get('1.0', 'end'))
+        L.killed.add(23)                                                # stopped
+        win.settle()
+        self.assertEqual(app.notice_text.cget('text'), "#22 isn't sending to ground stations")
+        del calls[:]
+        app.fix_btn.invoke()
+        win.settle()
+        self.assertEqual((calls, app.silent, app.notice.winfo_ismapped()), ([(22, 'fix_udp')], [], 0))
+        links[22] = FakeLink(22, 1, calls)                              # it is back, and put right
+        links[22].vehicle.udp_boot = 2
+        win.settle()
+        self.assertIn('#22 sends to ground stations over UDP again', app.msgs.get('1.0', 'end'))
+        links[21].vehicle.udp_boot = 35
+        win.settle()
+        self.assertEqual(app.silent, [21])
+        app.dismiss_btn.invoke()
+        win.settle()
+        self.assertEqual((app.silent, app.notice.winfo_ismapped()), ([], 0))
+
+    def test_instances_are_used_again(self):
+        win, app = self.win, self.app
+        app.fleet.links.clear()
+        started, popen, taken = [], g.subprocess.Popen, g.taken_ports
+
+        def start(*fields):
+            for var, value in zip((app.v_inst, app.v_tcp, app.v_swarm), fields):
+                var.set(value)
+            app.start()
+            win.settle(0.25)
+            return started[-1], app.v_inst.get(), app.v_tcp.get()
+
+        class Proc:
+            pid, poll, wait = 0, lambda self: self.code, lambda self: self.code
+
+            def __init__(self, cmd, **_):
+                self.code, self.stdout = None, io.BytesIO()
+                opts = dict(zip(cmd, cmd[1:]))
+                opts.update(c[1:].split(':', 1) for c in cmd if c.startswith('-') and ':' in c)
+                started.append((int(opts.get('Instance') or opts.get('--instance')), opts.get('TcpPort') or opts.get('--tcpport')))
+        g.subprocess.Popen, g.taken_ports = Proc, lambda *a: []
+        g_kill, g.kill_tree = g.kill_tree, lambda proc: None
+        try:
+            self.assertEqual(start(), ((0, None), '1', 'auto'))
+            self.assertEqual(start(), ((1, None), '2', 'auto'))
+            app.launches[0].killed.add(0)                               # Stop vehicle, on the first
+            app.launches[0].proc.code = 0
+            win.settle(0.25)
+            self.assertEqual(app.v_inst.get(), '0')
+            app.v_swarm.set('2')                                        # two together: there is room after the other
+            win.settle(0.25)
+            self.assertEqual(app.v_inst.get(), '2')
+            self.assertEqual(start(*(app.v_inst.get(), '6000', '2')), ((2, '6000'), '4', '6020'))
+            app.v_swarm.set('1')
+            win.settle(0.25)
+            self.assertEqual((app.v_inst.get(), app.v_tcp.get()), ('0', '6020'))
+            app.v_inst.set('7')                                         # the user's own choice stays
+            win.settle(0.25)
+            self.assertEqual(app.v_inst.get(), '7')
+            self.assertEqual(start(), ((7, '6020'), '8', '6030'))
+            for L in app.launches:
+                L.proc.code = 0
+            win.settle(0.25)
+            self.assertEqual((app.v_inst.get(), app.v_tcp.get()), ('7', '6000'))
+        finally:
+            g.subprocess.Popen, g.taken_ports, g.kill_tree = popen, taken, g_kill
 
     def test_map(self):
         win, m, c = self.win, self.map, self.map.canvas

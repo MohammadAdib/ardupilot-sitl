@@ -238,7 +238,8 @@ class Theme:
         root.configure(background=INK)
         for name, colour, font in (('TLabel', TEXT, self.font), ('Dim.TLabel', DIM, self.font),
                                    ('Faint.TLabel', FAINT, self.small), ('Small.TLabel', DIM, self.small),
-                                   ('Title.TLabel', TEXT, self.title), ('Strong.TLabel', TEXT, self.strong)):
+                                   ('Title.TLabel', TEXT, self.title), ('Strong.TLabel', TEXT, self.strong),
+                                   ('Warn.TLabel', WARN, self.strong)):
             st.configure(name, foreground=colour, background=PANEL, font=font)
         st.configure('TFrame', background=PANEL)
         st.configure('Ink.TFrame', background=INK)

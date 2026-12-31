@@ -62,16 +62,27 @@ def steps(note):
     # a plane, through the launcher
     app.v_inst.set(str(INSTANCE))
     app.v_udp.set('off')
+    before = {pid for pid, _ in g.all_sitl_processes()}
     app.start()
     up = wait(lambda: INSTANCE in app.last and app.last[INSTANCE].lat is not None, 90)
     note(up, 'a plane starts and shows on the map',
          app.last[INSTANCE] and 'mode %s' % app.last[INSTANCE].mode if up else app.out.get('1.0', 'end').strip()[-1500:])
     if up:
         everyone = g.all_sitl_processes()
-        note(any(pid in g.sitl_pids(INSTANCE) for pid, _ in everyone), 'its process is found', everyone)
+        note(any(pid in g.sitl_pids([INSTANCE])[INSTANCE] for pid, _ in everyone), 'its process is found', everyone)
         camera(app, note, wait)
-        note(g.stop_sitl(INSTANCE), 'Stop vehicle ends it')
+        # it restarts, as a ground station may ask of it: on Windows it is another process then
+        link = app.fleet.links.get(INSTANCE)
+        for _ in range(2):
+            if link is not None:
+                link.command(g.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, 1)
+                wait(lambda: app.fleet.links.get(INSTANCE) not in (None, link) and INSTANCE in app.last, 40)
+                was, link = link, app.fleet.links.get(INSTANCE)
+                note(link not in (None, was) and INSTANCE in app.last, 'it comes back after a restart')
+        note(g.stop_sitl([INSTANCE])[INSTANCE], 'Stop vehicle ends it')
         note(wait(lambda: INSTANCE not in app.last, 20), 'it leaves the map')
+        note(wait(lambda: not {p[0] for p in g.all_sitl_processes()} - before, 10), 'and no process of it is left',
+             g.all_sitl_processes())
     app.on_close()
 
 
